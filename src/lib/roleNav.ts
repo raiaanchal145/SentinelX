@@ -51,9 +51,11 @@ export const ROLE_NAV: Partial<Record<Role, NavItem[]>> = {
     { label: "Assets", path: "/admin/assets", icon: Server },
     { label: "Security Overview", path: "/admin/security-overview", icon: ShieldCheck },
     { label: "Security Events", path: "/admin/events", icon: Activity },
+    { label: "Settings", path: "/profile", icon: Settings },
   ],
   platform_soc_analyst: [
     { label: "SOC Queue", path: "/admin/soc-queue", icon: ShieldAlert, end: true },
+    { label: "Settings", path: "/profile", icon: Settings },
   ],
   organization_admin: [
     { label: "Dashboard", path: "/organization", icon: Building2, end: true },

@@ -136,6 +136,31 @@ function CatchAllRoute() {
   )
 }
 
+/**
+ * Universal profile & settings route.
+ * - Admin/sidebar roles (super_admin, platform_soc_analyst, organization_admin)
+ *   render ProfilePage directly (which integrates Sidebar + Topbar).
+ * - UserLayout roles (soc_analyst, it_developer, security_manager, auditor)
+ *   render ProfilePage wrapped inside UserLayout.
+ */
+function ProfileRoute() {
+  const { role } = getSession()
+  const isSidebarLayout =
+    role === "super_admin" ||
+    role === "platform_soc_analyst" ||
+    role === "organization_admin"
+
+  if (isSidebarLayout) {
+    return <ProfilePage />
+  }
+
+  return (
+    <UserLayout>
+      <ProfilePage />
+    </UserLayout>
+  )
+}
+
 function App() {
   return (
     <>
@@ -470,18 +495,19 @@ function App() {
         <Route path="/notifications/preferences" element={<NotificationPreferencesPage />} />
         <Route path="/devices" element={<ModuleGuard module="device_agents"><DevicesPage /></ModuleGuard>} />
         <Route path="/devices/:id" element={<ModuleGuard module="device_agents"><DeviceDetailPage /></ModuleGuard>} />
-        <Route path="/profile" element={<ProfilePage />} />
       </Route>
 
-      {/* PROFILE -- for super_admin, platform_soc_analyst, organization_admin */}
+      {/* PROFILE & SETTINGS -- universal route for every authenticated role */}
       <Route
         path="/profile"
         element={
-          <ProtectedRoute allowedRoles={["super_admin", "platform_soc_analyst", "organization_admin"]}>
-            <ProfilePage />
+          <ProtectedRoute>
+            <ProfileRoute />
           </ProtectedRoute>
         }
       />
+      <Route path="/settings" element={<Navigate to="/profile" replace />} />
+      <Route path="/admin/settings" element={<Navigate to="/profile" replace />} />
 
       {/* SOC ANALYST -- top navigation shell */}
 
