@@ -71,6 +71,11 @@ function Sidebar() {
       icon: ShieldCheck,
       path: "/admin/security-overview",
     },
+    {
+      name: "Security Events",
+      icon: Activity,
+      path: "/admin/events",
+    },
   ]
 
   /*

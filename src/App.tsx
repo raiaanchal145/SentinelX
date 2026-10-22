@@ -21,6 +21,7 @@ import SocOversightAdmin from "./features/admin/pages/SocOversight"
 import ItOversightAdmin from "./features/admin/pages/ItOversight"
 import AdminAssets from "./features/admin/pages/AdminAssets"
 import AdminSecurityOverview from "./features/admin/pages/AdminSecurityOverview"
+import AdminEvents from "./features/admin/pages/AdminEvents"
 import Organizations from "./features/admin/pages/Organizations"
 import OrganizationDetail from "./features/admin/pages/OrganizationDetail"
 import SocTeam from "./features/admin/pages/SocTeam"
@@ -442,6 +443,15 @@ function App() {
         element={
           <ProtectedRoute allowedRoles={["super_admin"]}>
             <AdminSecurityOverview />
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
+        path="/admin/events"
+        element={
+          <ProtectedRoute allowedRoles={["super_admin"]}>
+            <AdminEvents />
           </ProtectedRoute>
         }
       />

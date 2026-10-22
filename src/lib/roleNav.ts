@@ -50,6 +50,7 @@ export const ROLE_NAV: Partial<Record<Role, NavItem[]>> = {
     { label: "IT Oversight", path: "/admin/it-oversight", icon: Wrench },
     { label: "Assets", path: "/admin/assets", icon: Server },
     { label: "Security Overview", path: "/admin/security-overview", icon: ShieldCheck },
+    { label: "Security Events", path: "/admin/events", icon: Activity },
   ],
   platform_soc_analyst: [
     { label: "SOC Queue", path: "/admin/soc-queue", icon: ShieldAlert, end: true },
