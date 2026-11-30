@@ -30,8 +30,8 @@ from alembic.config import Config
 
 from app.config import settings
 
-MIGRATION_HEAD = "c4d5e6f7a8b9"  # response actions + tool governance (bumped each new migration)
-PREVIOUS_REVISION = "b0c1d2e3f4a5"  # -1 from HEAD lands on the ai layer cost-caps migration
+MIGRATION_HEAD = "f1a2b3c4d5e6"  # sessions.last_seen_at + 2FA columns -- P25 (bumped each new migration)
+PREVIOUS_REVISION = "e8f9a0b1c2d3"  # -1 from HEAD lands on the admin oversight query indexes migration -- P22
 SCRATCH_DB = "sentinelx_migration_scratch"
 
 
@@ -116,10 +116,11 @@ async def test_upgrade_empty_populated_and_downgrade(monkeypatch):
             assert pending_table is None
 
         # ------------------------------------------------------------
-        # 2. Downgrade -1 (the spec's own gate): back to b0c1d2e3f4a5.
-        #    c4d5e's downgrade drops the P19 columns/structures and
-        #    leaves the invite-only state (enum without 'pending',
-        #    pending_registrations gone) untouched.
+        # 2. Downgrade -1 (the spec's own gate): back to e8f9a0b1c2d3.
+        #    f1a2b's downgrade drops the P25 columns (last_seen_at,
+        #    2FA) and leaves the invite-only state (enum without
+        #    'pending', pending_registrations gone) untouched -- those
+        #    structures are from migrations much earlier in the chain.
         # ------------------------------------------------------------
         await asyncio.to_thread(command.downgrade, _alembic_config(), "-1")
 

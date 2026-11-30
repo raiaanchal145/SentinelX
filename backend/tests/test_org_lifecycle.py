@@ -119,7 +119,7 @@ async def test_full_invite_only_lifecycle(client, db_session):
 
     dev_me = await client.get("/api/v1/auth/me", headers=auth(dev_token))
     assert dev_me.status_code == 200
-    assert dev_me.json()["effective_modules"] == {"assets": "write", "it_tickets": "write"}
+    assert dev_me.json()["effective_modules"] == {"assets": "write", "it_tickets": "write", "device_agents": "write"}
 
     # 5. Owner denies a module for that member; it disappears from
     #    effective_modules.
@@ -131,7 +131,7 @@ async def test_full_invite_only_lifecycle(client, db_session):
     assert deny_resp.status_code == 200
 
     dev_me_after_deny = await client.get("/api/v1/auth/me", headers=auth(dev_token))
-    assert dev_me_after_deny.json()["effective_modules"] == {"assets": "write"}
+    assert dev_me_after_deny.json()["effective_modules"] == {"assets": "write", "device_agents": "write"}
 
     # 6. Inviting a soc_analyst is rejected while the organization is
     #    managed, since only platform SOC staff work its incidents.
@@ -172,7 +172,7 @@ async def test_full_invite_only_lifecycle(client, db_session):
     # gated -- in managed mode the platform SOC works the tickets).
     assert soc_me_resp.json()["effective_modules"] == {
         "assets": "read", "soc": "write", "incidents": "write", "it_tickets": "write",
-        "ai_agents": "write", "reports": "write",
+        "ai_agents": "write", "reports": "write", "device_agents": "write",
     }
 
     # 9. The platform admin's view of "has the owner accepted yet?":

@@ -30,8 +30,6 @@ from tests.helpers import make_organization
 
 pytestmark = pytest.mark.asyncio
 
-NOW = datetime.now(timezone.utc)
-
 REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
@@ -115,8 +113,14 @@ async def _drain(eager_queue, *, store=None):
 
 
 def _sim_events(scenario, seed=42):
-    """A simulator scenario as an API batch, timestamps rebased to now."""
-    events = generate(scenario, seed=seed, base_time=NOW)
+    """A simulator scenario as an API batch, timestamps rebased to the
+    actual current time at call time (NOT a module-level constant --
+    this suite takes many minutes to run end to end, and a frozen
+    "now" computed once at import time can drift past a rule's own
+    window by the time a particular test executes, making a
+    windowed rule (threshold/sequence) spuriously miss events that are
+    well within the attack's own timeline)."""
+    events = generate(scenario, seed=seed, base_time=datetime.now(timezone.utc))
     return [{k: v for k, v in e.items() if not k.startswith("_")} for e in events]
 
 
