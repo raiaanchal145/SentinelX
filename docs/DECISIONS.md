@@ -1121,3 +1121,55 @@ The reports module (`app/reports.py`, `app/routers/reports.py`) generated identi
 - **Privileged actions (audit report)**: `member.access_update`, `member.role_change`, `organization.access_update`, `organization.modules_update` (access changes), `approval.decided` (approval decisions), `device.revoked` (device revokes), `report.export` (report exports) -- the concrete audit-log `action` strings already written elsewhere in the app, not a new taxonomy.
 - **Auditor's visible report types**: `incident` and `audit` only (the playbook's own suggestion) -- `management` (AI spend, approvals) and `sla` (ticket/assignee workload) are operational, not compliance, concerns. Enforced server-side in `generate_report` (`403 report_type_not_allowed_for_role`); `GET /reports/summary` is NOT restricted by type for the auditor, since a live, unsaved view carries no record an auditor could misuse, and restricting it would block nothing a saved report wouldn't already block.
 - **Window validation status code**: the task specifies 400 for `from > to` and for windows over 366 days. This repo's general time-range helper (`timeutils.require_ordered_range`) uses 422 for the same mistake elsewhere; reports uses its own 400 `invalid_time_range` check instead of that helper, matching the explicit instruction rather than the general convention.
+
+## S3 Audit logs: access model, redaction, and the DECIDE step
+
+The audit-log API (`app/routers/audit_logs.py`) was missing entirely --
+`AuditLog` had writers everywhere but no reader. The choices below were
+ambiguous and needed a documented pick.
+
+- **DECIDE step finding**: `backend/app/routers/organization.py` has no
+  "Activity" query. The real P03 implementation lives in
+  `admin_organizations.py` -- an inline `recent_activity` block and a
+  dedicated `GET /{organization_id}/activity` endpoint, both
+  `super_admin`-only, offset-paginated, unfiltered, and with no
+  redaction or actor-name resolution. Its row-shape convention
+  (`id`/`action`/`actor_type`/`actor_id`/`target_type`/`target_id`/
+  `created_at`/`details`) was reused as the base for this router's
+  rows; the endpoint itself was not reusable (wrong scope, wrong
+  pagination, no redaction) so a new one was written.
+- **`security_manager` gets `audit_logs: read`, not `write`**: the task
+  asked for manager visibility into the org's audit trail without
+  export. `auditor` keeps `write`, which here means "may call
+  `/export`" -- there is no write/edit path to `audit_logs` anywhere in
+  this API; the table is append-only and every write goes through
+  `app/audit.py`.
+- **Redaction is key-name-based, not a fixed field list**: any `details`
+  key whose name contains (case-insensitively) `password`, `token`,
+  `secret`, `key`, `code`, `hash`, or `authorization` is redacted,
+  recursively through nested objects/arrays, rather than enumerating
+  every field name a future writer might log. A false positive
+  (redacting a harmless field that happens to contain "key") is the
+  safe failure mode for a security-sensitive log; a false negative
+  (a new credential field nobody thought to add to an enum) is not.
+- **Export cap is a hard 413, not a silent truncation**: a CSV with
+  fewer rows than its filters implied would look correct and be wrong.
+  10,000 matches the cap the reports module already uses for
+  `privileged_actions`-style lists in this codebase.
+- **`platform_soc_analyst` scoping reuses `soc_visible_organization_ids()`
+  unchanged** (the same helper `reports.py` uses for SOC/report
+  scoping) rather than a parallel audit-specific helper -- an
+  organization's own accounts are scoped directly to
+  `scope.organization_id` instead (bypassing that helper entirely),
+  since audit-log visibility for an org's own `security_manager`/
+  `auditor`/owner must not depend on `soc_mode` the way SOC data
+  visibility does: a managed organization's own compliance staff can
+  still see their own audit trail even though they have no SOC
+  visibility.
+- **CSV injection hardening was left out of the export**, unlike
+  `reports.py`'s CSV export: every column here is either a
+  system-controlled value (`action`, `actor_type`, UUIDs, timestamps)
+  or JSON-serialized `details` whose values are already
+  individually quoted by the `csv` module's own RFC 4180 escaping; the
+  task's own spec for this endpoint did not ask for it, unlike S2's
+  explicit instruction for reports.

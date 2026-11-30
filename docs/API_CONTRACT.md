@@ -1219,6 +1219,62 @@ All times are `app.timeutils.utcnow()`/`parse_query_time()` -- never a bare `dat
 | `GET /api/v1/reports/{id}/csv` | `reports` module (read) | CSV download of the saved snapshot; audited `report.export`. |
 
 
+## Audit logs: `/api/v1/audit-logs` (S3)
+
+Read-only, filtered access to the append-only `audit_logs` table (writers
+are `app/audit.py` `write_audit_log`/`audit_from_scope`, called from
+every other router -- there is no write/edit endpoint here at all).
+
+**Access**: `audit_logs` module. `security_manager` has `read`;
+`auditor` has `write`, which for this API means "may call
+`/export`" -- there is nothing to actually write. The organization
+owner (`organization_admin`) has `write` through the usual
+effective-access calculation. `soc_analyst` and `it_developer` have no
+`audit_logs` module entry at all -- `403 module_not_available`.
+`super_admin` and `platform_soc_analyst` bypass the module check
+entirely (same as every other `require_module` gate); `platform_soc_analyst`
+is then scoped to `soc_visible_organization_ids()` same as SOC/reports.
+
+**Scoping**: an organization account always sees only its own
+organization, regardless of `?organization_id=` (404
+`audit_log_scope_not_found` if it names a different org).
+`platform_soc_analyst` sees only its assigned, `soc_mode=managed`,
+`status=active` organizations. `super_admin` sees every organization
+unless `?organization_id=` narrows to one.
+
+**Filters** (both endpoints): `action` (prefix match), `q` (free-text
+substring match on `action`), `actor_type`, `actor_id`, `target_type`,
+`target_id`, `time_from`/`time_to` (via `app.timeutils.parse_query_time`,
+inclusive on both ends).
+
+**Pagination** (`GET /api/v1/audit-logs` only): keyset, ordered
+`created_at DESC, id DESC` -- the same opaque base64 `cursor`/`next_cursor`
+convention as `GET /api/v1/notifications`. `limit` defaults to 50, max 200.
+
+**Actor resolution**: each row's `actor_name`/`actor_role` are resolved
+with one batched query per actor table (never one query per row) --
+`admin`/`user` actor rows look up `Admin`/`User` by `actor_id`;
+`ai_agent` is always `"AI Agent"`/`"ai_agent"`, `system` is always
+`"System"`/`"system"`.
+
+**Redaction**: `details` is never returned raw. Any key whose name
+contains (case-insensitively) `password`, `token`, `secret`, `key`,
+`code`, `hash`, or `authorization` is replaced with `"[redacted]"`
+(recursively, through nested objects/arrays); any string value over
+500 characters is truncated with a `"...[truncated]"` suffix. Applied
+identically to the JSON response and the CSV export.
+
+**Export** (`GET /api/v1/audit-logs/export`): same filters, CSV, hard
+capped at 10,000 rows -- `413 audit_export_too_large` beyond that
+rather than a silently-truncated file. Writes its own audit row
+(`audit_log.export`, `details.after` holding the filters used and the
+row count -- never the exported rows themselves).
+
+| Method & Path | Scope | Notes |
+|---|---|---|
+| `GET /api/v1/audit-logs` | `audit_logs` module (read) | Filtered, keyset-paginated. Returns `{entries: [...], next_cursor}`. |
+| `GET /api/v1/audit-logs/export` | `audit_logs` module (write) | Same filters as CSV; 10,000-row cap; audited `audit_log.export`. |
+
 ## Error code reference (structured-detail endpoints only)
 
 | Code | Status | Where |
@@ -1266,3 +1322,6 @@ All times are `app.timeutils.utcnow()`/`parse_query_time()` -- never a bare `dat
 | `invalid_time_range` | 400 | `reports.py`: `date_from > date_to`, or a window over 366 days, or an unparseable date |
 | `report_type_not_allowed_for_role` | 403 | `reports.py`: `auditor` requested `management` or `sla` |
 | `report_not_found` | 404 | `reports.py`: unknown report id or cross-tenant attempt |
+| `audit_log_scope_not_found` | 404 | `audit_logs.py`: `organization_id` not visible to the caller |
+| `audit_export_too_large` | 413 | `audit_logs.py`: filtered export would exceed 10,000 rows |
+| `invalid_cursor` | 400 | `audit_logs.py` / `notifications.py`: malformed pagination cursor |
