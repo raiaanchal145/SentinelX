@@ -308,4 +308,8 @@ python new_test.py --module Login --name "Verify remember me persistence" --owne
 - **Rule 1 (Branch):** All QA commits remain strictly on the `ansh-dev` branch locally. Do not push without TL approval.
 - **Rule 2 (No Manual Excel Edits for Cases):** Never add or delete test rows in Excel. Use `python new_test.py` or write `@tc` decorated test functions in code.
 - **Rule 3 (Safe DB Only):** Never point `TEST_DATABASE_URL` to staging, production, or shared team databases.
+- **Rule 4 (Your Own Branch and Identity):** Each person commits only on their own branch (`ansh-dev`, `riteka-dev`, `aanchal-dev`), under their own git identity on their own laptop -- `git config user.name` and `git config user.email` must match that person's own GitHub account, never a shared or borrowed identity.
+- **Rule 5 (PR Into ansh-dev):** Open a pull request from your branch into `ansh-dev`. Only the team lead merges `ansh-dev` into `main`.
+- **Rule 6 (One Migration PR at a Time):** Only one Alembic migration PR may be open at once. Run `alembic heads` before and after every merge -- it must show exactly one head both times, or two migrations landed concurrently and need to be rebased into one linear chain first.
+- **Rule 7 (Shared Files: Append Only):** `backend/app/main.py`, `src/App.tsx`, `docs/API_CONTRACT.md`, and `docs/DECISIONS.md` are touched by nearly every branch. Edit them only by appending a new section at the end (a new router/route line, a new doc entry) -- never reorder or rewrite another branch's existing lines in these files, so merges stay simple.
 

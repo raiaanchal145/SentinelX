@@ -4,9 +4,18 @@ Standing rules every change in this repo follows. When a prompt and this file di
 
 ## Branching and commits
 
-- **All commits go on `ansh-dev`. Never commit directly to `main`, and do not create throwaway feature branches** — `ansh-dev` is the integration branch and the user merges it into `main` themselves.
+- **All commits made in this assistant session go on `ansh-dev`. Never commit directly to `main`, and do not create throwaway feature branches** — `ansh-dev` is the integration branch for this user's own work.
 - Small commits with clear messages; never push unless asked.
 - Never discard, stash, or rewrite changes you did not make.
+
+### Team workflow
+
+The team is three people, each working on their own branch:
+
+- Each person commits only on their own branch (`ansh-dev`, `riteka-dev`, `aanchal-dev`), under their OWN git identity on their own laptop — `git config user.name` and `git config user.email` must match that person's own GitHub account, never a shared or borrowed identity.
+- Each person opens a pull request from their branch into `ansh-dev`. The team lead is the only one who merges `ansh-dev` into `main`.
+- Only one Alembic migration PR may be open at a time. `alembic heads` must show exactly one head both before and after every merge — into `ansh-dev` or from `ansh-dev` into `main`. Two heads means two migration PRs landed concurrently and need to be rebased into a single linear chain before merging further.
+- Shared files that nearly every branch touches — `backend/app/main.py`, `src/App.tsx`, `docs/API_CONTRACT.md`, `docs/DECISIONS.md` — are edited only by **appending a new section at the end** (a new router/route registration line, a new doc entry), never by reordering or rewriting another branch's existing lines in them. This keeps merges a simple three-way append instead of a conflict.
 
 ## Gates before every commit
 
