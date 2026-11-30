@@ -7,17 +7,34 @@ allowed list -- so any future anonymous account-creation path trips the
 suite, not a security review.
 
 Allowed anonymous endpoints (docs/API_CONTRACT.md):
-  login, forgot-password, reset-password, verify-email,
+  login, login-2fa, forgot-password, reset-password, verify-email,
   resend-verification, invitations validate/accept, health.
 FastAPI's own /docs, /redoc and /openapi.json are documentation, not
 data; they are excluded here.
 
-POST /api/v1/events (P07) is listed here too, but it is NOT anonymous
-in practice: it authenticates with an event-source API key (P06's
-get_event_source_from_api_key), which is not part of the user-token
-chain this scanner recognizes. It is allow-listed with an explicit
-companion test below that pins 401 without a valid key, so the route
-can never silently become truly anonymous.
+POST /api/v1/events (P07), POST /api/v1/agent/heartbeat and
+GET /api/v1/agent/config (P20) are listed here too, but none of them
+is anonymous in practice: each authenticates with its own API key
+(an event-source key, or a device-agent key checked by hand against
+Authorization: Bearer in the handler body), which is not part of the
+user-token chain this scanner recognizes. Each is allow-listed with an
+explicit companion test below that pins 401 without a valid key, so
+none of the three can ever silently become truly anonymous.
+
+POST /api/v1/agent/enroll (P20) is genuinely anonymous by design: it
+is the bootstrap step that swaps a single-use, 30-minute enrollment
+token (already gated on consent having been granted) for a device API
+key -- the same shape as POST /api/v1/invitations/accept, which is
+also on this list.
+
+GET /api/v1/devices/consent-categories and
+GET /api/v1/devices/enrollment-tokens/{token}/preview (P20) are
+intentionally public: the first is a static reference list (consent
+category names + the current consent text version) shown on the
+consent screen before the device has any credentials; the second lets
+that same screen preview a specific enrollment (org name, asset,
+expiry) using only the one-time token in the URL, and never leaks data
+for a token that doesn't exist, is wrong, or has already been used.
 """
 
 from fastapi.routing import APIRoute
@@ -26,6 +43,7 @@ from app.main import app
 
 ALLOWED_ANONYMOUS = {
     ("POST", "/api/v1/auth/login"),
+    ("POST", "/api/v1/auth/login-2fa"),
     ("POST", "/api/v1/auth/forgot-password"),
     ("POST", "/api/v1/auth/reset-password"),
     ("POST", "/api/v1/auth/verify-email"),
@@ -34,8 +52,16 @@ ALLOWED_ANONYMOUS = {
     ("POST", "/api/v1/invitations/accept"),
     ("GET", "/api/v1/health"),
     # Key-authenticated (not user-token) -- see the docstring + the
-    # companion test pinning 401 without a valid key.
+    # companion tests pinning 401 without a valid key.
     ("POST", "/api/v1/events"),
+    ("POST", "/api/v1/agent/heartbeat"),
+    ("GET", "/api/v1/agent/config"),
+    # Bootstrap step gated by a single-use, consent-linked enrollment
+    # token -- same shape as POST /api/v1/invitations/accept above.
+    ("POST", "/api/v1/agent/enroll"),
+    # Public reference/preview data -- see the docstring.
+    ("GET", "/api/v1/devices/consent-categories"),
+    ("GET", "/api/v1/devices/enrollment-tokens/{token}/preview"),
 }
 
 
@@ -127,6 +153,36 @@ async def test_event_ingestion_is_key_gated(client):
 
     resp = await client.post(
         "/api/v1/events", json={}, headers={"Authorization": "Bearer sx_bogus_0000"}
+    )
+    assert resp.status_code == 401
+    assert resp.json()["detail"]["code"] == "invalid_api_key"
+
+
+async def test_agent_heartbeat_is_key_gated(client):
+    """POST /api/v1/agent/heartbeat is allow-listed above only because
+    its auth is a device-agent API key checked by hand in the handler
+    (_resolve_device_agent), not the user-token chain the scanner
+    knows. This pins that it is NOT actually anonymous."""
+    resp = await client.post("/api/v1/agent/heartbeat", json={})
+    assert resp.status_code == 401
+    assert resp.json()["detail"]["code"] == "invalid_api_key"
+
+    resp = await client.post(
+        "/api/v1/agent/heartbeat", json={}, headers={"Authorization": "Bearer sx_bogus_0000"}
+    )
+    assert resp.status_code == 401
+    assert resp.json()["detail"]["code"] == "invalid_api_key"
+
+
+async def test_agent_config_is_key_gated(client):
+    """GET /api/v1/agent/config -- same device-agent key gate as
+    heartbeat above; see that test's docstring."""
+    resp = await client.get("/api/v1/agent/config")
+    assert resp.status_code == 401
+    assert resp.json()["detail"]["code"] == "invalid_api_key"
+
+    resp = await client.get(
+        "/api/v1/agent/config", headers={"Authorization": "Bearer sx_bogus_0000"}
     )
     assert resp.status_code == 401
     assert resp.json()["detail"]["code"] == "invalid_api_key"
