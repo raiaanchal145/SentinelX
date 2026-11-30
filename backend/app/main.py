@@ -15,6 +15,7 @@ from app.routers import (
     approvals,
     assignment_rules,
     assets,
+    audit_logs,
     auth,
     detection,
     devices,
@@ -110,3 +111,4 @@ app.include_router(admin_oversight.router)
 app.include_router(profile.router)
 app.include_router(reports.router)
 app.include_router(palette.router)
+app.include_router(audit_logs.router)

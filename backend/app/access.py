@@ -84,6 +84,10 @@ ROLE_DEFAULT_MODULES: dict[UserRole, dict[str, str]] = {
         ModuleKey.approvals.value: ACCESS_WRITE,
         ModuleKey.reports.value: ACCESS_WRITE,
         ModuleKey.device_agents.value: ACCESS_WRITE,
+        # S3: read-only audit log access -- the manager can see the
+        # organization's audit trail, but export/CSV stays auditor-only
+        # (there is no write path to audit_logs from this API at all).
+        ModuleKey.audit_logs.value: ACCESS_READ,
     },
     # assets: read, not write -- the Assets feature (app/routers/
     # assets.py) reserves module-level write on assets for
