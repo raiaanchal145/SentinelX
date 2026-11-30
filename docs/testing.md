@@ -10,7 +10,7 @@ Two independent pytest suites exist in this repo. They are not interchangeable, 
   pytest
   ```
   (or the exact gate command from `docs/CONVENTIONS.md`: `cd backend && ../.venv/Scripts/python -m pytest`). It reads its database from the `TEST_DATABASE_URL` env var if set, otherwise builds `<DATABASE_URL's host/port>/sentinelx_test` from `app/config.py`'s `settings.database_url` (see `backend/tests/conftest.py`). Every table is created fresh per test and dropped afterward -- nothing persists between runs, and this suite does not itself refuse an unsafe `TEST_DATABASE_URL`, so set it correctly.
-- **repo-root `tests/` (73 tests, the QA suite)** -- the Excel-reporting QA automation described in README "5. QA Automation & Excel Test Report": every test carries `@tc` metadata, and results plus detection-accuracy metrics get written to `test_cases.xlsx` after the run. Run it from the repo root:
+- **repo-root `tests/` (55 tests, the QA suite)** -- the Excel-reporting QA automation described in README "5. QA Automation & Excel Test Report": every test carries `@tc` metadata, and results plus detection-accuracy metrics get written to `test_cases.xlsx` after the run. Run it from the repo root:
   ```
   pytest
   ```
