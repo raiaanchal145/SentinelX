@@ -71,6 +71,16 @@ function Sidebar() {
       icon: ShieldCheck,
       path: "/admin/security-overview",
     },
+    {
+      name: "Security Events",
+      icon: Activity,
+      path: "/admin/events",
+    },
+    {
+      name: "Settings",
+      icon: Settings,
+      path: "/profile",
+    },
   ]
 
   /*
@@ -212,6 +222,11 @@ function Sidebar() {
       name: "SOC Queue",
       icon: ShieldAlert,
       path: "/admin/soc-queue",
+    },
+    {
+      name: "Settings",
+      icon: Settings,
+      path: "/profile",
     },
   ]
 

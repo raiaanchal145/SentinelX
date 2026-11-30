@@ -1,0 +1,8 @@
+# Normalize line endings across platforms: this repo stores LF in git,
+# and each checkout gets its own native line ending back on checkout.
+* text=auto
+
+# Treat Excel files as binary in git to prevent merge conflicts or corrupted diffs
+test_cases.xlsx binary
+*.xlsx binary
+

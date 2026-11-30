@@ -1,18 +1,12 @@
-import EmptyState from "../../../components/EmptyState"
-import DemoDataChip from "../../../components/shared/DemoDataChip"
+import ReportsWorkspace from "../../reports/ReportsWorkspace"
 
 function AuditorReports() {
   return (
-    <div className="space-y-4">
-      <div className="flex justify-end">
-        <DemoDataChip />
-      </div>
-
-      <EmptyState
-        title="Reports"
-        description="Reports arrive with the reporting phase."
-      />
-    </div>
+    <ReportsWorkspace
+      title="Audit reports"
+      subtitle="Audit activity and security posture evidence for compliance reviews."
+      defaultReportType="audit"
+    />
   )
 }
 

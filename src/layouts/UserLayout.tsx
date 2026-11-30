@@ -63,7 +63,7 @@ export function usePageChrome(crumbs: Crumb[], actions: ReactNode = null) {
   })
 }
 
-function UserLayout() {
+function UserLayout({ children }: { children?: ReactNode } = {}) {
   const location = useLocation()
   const navigate = useNavigate()
   const session = getSession()
@@ -280,7 +280,7 @@ function UserLayout() {
         className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-6 outline-none lg:px-6"
       >
         <PageChromeContext.Provider value={chromeValue}>
-          <Outlet />
+          {children ?? <Outlet />}
         </PageChromeContext.Provider>
       </main>
     </div>
