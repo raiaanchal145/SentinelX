@@ -1184,6 +1184,41 @@ Provides keyboard-driven scoped search across alerts, incidents, tickets, and as
 | `GET /api/v1/palette/search?q={query}&limit=5` | Any authenticated account | Scoped entity search across `alerts` (title/rule/ID), `incidents` (title/summary/ID), `tickets` (title/ticket_number/ID), and `assets` (name/hostname/IP/ID). For `super_admin`: all organizations. For `platform_soc_analyst`: alerts and incidents in assigned managed orgs. For tenant accounts: strictly scoped to caller's `organization_id`. |
 
 
+## Reports: `/api/v1/reports` (S2)
+
+Four report types over the pipeline tables -- `incident`, `management`, `sla`, `audit` -- built by `app/reports.py`'s `build_report(db, organization_ids, report_type, start, end)` and persisted as a JSONB snapshot in `reports` (`Report.content`): a saved report shows what the data looked like at generation time, never a replayed query. `GET /reports/summary` builds the same content live, for the same `report_type`, without saving it.
+
+All times are `app.timeutils.utcnow()`/`parse_query_time()` -- never a bare `datetime.now()`. Every endpoint is gated by the `reports` module (`require_module(ModuleKey.reports.value)`, write for `/generate`); scoping is the project's usual shape: an organization's own accounts see only their organization, `platform_soc_analyst` only `soc_visible_organization_ids()`, `super_admin` every organization unless `organization_id` narrows it. `/generate` requires exactly one resolved organization (`400 organization_required` when `super_admin`/a multi-org `platform_soc_analyst` didn't pick one).
+
+**Window**: either `days` (1..366, default 30) or an explicit `date_from`/`date_to` pair (via `timeutils.parse_query_time`); passing both is rejected. `date_from > date_to` or a window spanning more than 366 days is `400 invalid_time_range`. `end` is exclusive for totals (a "last 30 days" report covers exactly 30 whole days) and inclusive for the day-bucket timelines.
+
+**Definitions** (docs/DECISIONS.md has the full reasoning for each):
+- **MTTA** = average, over alerts *created* in the window, of (the alert's first `alert_history` row with `action="acknowledge"` → its `created_at`) minus `alerts.created_at`. Alerts never acknowledged are excluded from the average (not counted as zero).
+- **MTTR** = average, over incidents *resolved* in the window (`resolved_at` in `[start, end)`), of `resolved_at - opened_at`.
+- **SLA compliance %** = (tickets resolved in the window on or before their `resolve_due_at`) / (tickets resolved in the window **that have a `resolve_due_at`**). Tickets resolved with no due date are excluded from both sides of the ratio -- there is nothing to be compliant *with*. `null` when the denominator is 0.
+- **Open / pending counts** (open incidents, open tickets, pending approvals) are a snapshot **as of the window's end**: not-yet-closed rows that existed by `end`, regardless of when they were opened -- not restricted to rows opened inside the window.
+- **At-risk tickets** (sla report only) are a live snapshot as of **now** (not the window end): open, have a `resolve_due_at`, not yet breached, and due within 24 hours.
+- **Incident "category"**: `Incident` has no category column. Category is the `rule_name` of the incident's earliest-linked alert (via `incident_alerts` → `alerts`), the same attack-type vocabulary `top_rules` already uses elsewhere; `null` for an incident with no linked alert (e.g. opened manually with none attached).
+
+**Report-type content**:
+- `incident` -- incident counts by status/severity/category, MTTR, top rules (by linked-alert `rule_name`), linked alert count, timeline.
+- `management` -- KPIs (alerts, incidents, MTTA, MTTR, open critical incidents), approvals pending (as-of-end) / decided (in-window), AI usage (`agent_runs` started in-window: run count, total `tokens_used`, total `cost_usd`) when the organization has `ai_enabled`, else omitted.
+- `sla` -- ticket counts by priority, SLA compliance %, breached list (`ticket_number`, `priority`, how long overdue), at-risk-now list.
+- `audit` -- audit-log counts by action and by `actor_type`, and a privileged-actions list: `member.access_update`, `member.role_change`, `organization.access_update`, `organization.modules_update` (access changes); `approval.decided` (approval decisions); `device.revoked` (device revokes); `report.export` (report exports).
+
+**Auditor restriction**: the `auditor` role may only generate/view live summaries of `incident` and `audit` report types -- `management` and `sla` are platform/ops-facing. Enforced server-side (`403 report_type_not_allowed_for_role`), not just hidden in the UI.
+
+**CSV export** (`GET /reports/{id}/csv`): `report_csv()` flattens the snapshot into `section,metric,value` rows. CSV-injection safe: a cell whose text starts with `=`, `+`, `-`, `@`, a tab, or a carriage return gets a leading `'`; embedded commas/quotes/newlines are quoted per RFC 4180. `Content-Type: text/csv`; `Content-Disposition` filename is always the fixed, non-user-controlled pattern `report-<type>-<YYYY-MM-DD>.csv`. Every export writes an audit row `report.export` (`target_type="report"`), and every generation writes `report.generate` -- neither audit row's `details` contains the report's actual content, only `{report_type, days|date_from/date_to}`.
+
+| Method & Path | Scope | Notes |
+|---|---|---|
+| `GET /api/v1/reports/summary?report_type=&days=&organization_id=` | `reports` module (read) | Live aggregate, not persisted. |
+| `GET /api/v1/reports?organization_id=&limit=` | `reports` module (read) | List saved report snapshots (metadata only, no `content`). |
+| `POST /api/v1/reports/generate` | `reports` module (write) | Body: `report_type`, `days` or `date_from`/`date_to`, `organization_id?`. Persists a snapshot; audited `report.generate`. |
+| `GET /api/v1/reports/{id}` | `reports` module (read) | Full saved snapshot including `content`. |
+| `GET /api/v1/reports/{id}/csv` | `reports` module (read) | CSV download of the saved snapshot; audited `report.export`. |
+
+
 ## Error code reference (structured-detail endpoints only)
 
 | Code | Status | Where |
@@ -1225,3 +1260,9 @@ Provides keyboard-driven scoped search across alerts, incidents, tickets, and as
 | `assignee_not_in_scope` | 422 | `admin_oversight.py`: platform SOC analyst not assigned to target organization |
 | `assignee_not_found` | 404 | `admin_oversight.py`: platform SOC analyst account not found or inactive |
 | `alert_not_found` / `incident_not_found` | 404 | `admin_oversight.py`: target alert or incident not found |
+| `report_scope_not_found` | 404 | `reports.py`: `organization_id` not visible to the caller |
+| `organization_required` | 400 | `reports.py`: `/generate` needs exactly one resolved organization |
+| `invalid_report_type` | 400 | `reports.py`: `report_type` not one of incident/management/sla/audit |
+| `invalid_time_range` | 400 | `reports.py`: `date_from > date_to`, or a window over 366 days, or an unparseable date |
+| `report_type_not_allowed_for_role` | 403 | `reports.py`: `auditor` requested `management` or `sla` |
+| `report_not_found` | 404 | `reports.py`: unknown report id or cross-tenant attempt |
