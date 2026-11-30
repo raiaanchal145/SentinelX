@@ -1,5 +1,23 @@
 # Testing
 
+## Which pytest do I run?
+
+Two independent pytest suites exist in this repo. They are not interchangeable, cover different things, and must never point at the same database while running concurrently:
+
+- **`backend/tests` (448 functions)** -- unit/integration coverage for the FastAPI backend itself (routers, access control, the detection engine, alerting, AI agents). Run it from `backend/`:
+  ```
+  cd backend
+  pytest
+  ```
+  (or the exact gate command from `docs/CONVENTIONS.md`: `cd backend && ../.venv/Scripts/python -m pytest`). It reads its database from the `TEST_DATABASE_URL` env var if set, otherwise builds `<DATABASE_URL's host/port>/sentinelx_test` from `app/config.py`'s `settings.database_url` (see `backend/tests/conftest.py`). Every table is created fresh per test and dropped afterward -- nothing persists between runs, and this suite does not itself refuse an unsafe `TEST_DATABASE_URL`, so set it correctly.
+- **repo-root `tests/` (73 tests, the QA suite)** -- the Excel-reporting QA automation described in README "5. QA Automation & Excel Test Report": every test carries `@tc` metadata, and results plus detection-accuracy metrics get written to `test_cases.xlsx` after the run. Run it from the repo root:
+  ```
+  pytest
+  ```
+  It reads its database from the same `TEST_DATABASE_URL` env var (see `config.py`), defaulting the same way to `<DATABASE_URL>/sentinelx_test` if unset. Unlike the backend suite, this one actively refuses to start (`config.validate_test_database_url()`) if the resolved database name doesn't contain the word `test`, or if the URL matches a known cloud-hosted pattern (Supabase, AWS RDS, Neon, Render, etc.) -- **the root QA suite must only ever point at a database whose name contains "test"**, never staging, production, or a shared team database.
+
+If you need to run both suites around the same time, point `TEST_DATABASE_URL` at two *different* databases whose names both contain `test` (e.g. `sentinelx_test` for the backend suite, `sentinelx_qa_test` for the root suite) so one suite's table create/drop cycle can't race the other's.
+
 ## Backend (pytest)
 
 One-time setup, per developer machine:
