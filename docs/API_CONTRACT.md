@@ -544,6 +544,50 @@ structural; Redis down degrades to in-memory windows (a detection may
 be delayed, never fabricated). A disabled rule never fires, and a
 replayed batch (already-deduplicated events) evaluates nothing new.
 
+### `GET /api/v1/detection/rules/quality` (S7)
+
+Production-side, org-scoped precision per rule over a trailing window
+(`?window_days=1..365`, default 30) -- no labelled ground truth
+needed, unlike the synthetic eval below. Every builtin + the
+organization's own rule is listed, including ones with zero alerts in
+the window:
+
+```json
+{
+  "window_days": 30, "window_start": "...",
+  "rules": [
+    {
+      "id": "uuid", "name": "...", "severity": "high", "builtin": true,
+      "alerts_created": 12, "dismissed": 3, "converted": 7,
+      "incidents_false_positive": 1,
+      "analyst_confirmed_precision": 0.7
+    }
+  ]
+}
+```
+
+- `dismissed` / `converted` are the analyst's own call on each alert --
+  the real-world proxy for false positive / true positive, since
+  production has no labelled ground truth.
+- `incidents_false_positive`: of the alerts converted into an
+  incident, how many of those incidents were LATER marked
+  `FALSE_POSITIVE`. Reported alongside the headline number rather than
+  subtracted from it (see docs/DECISIONS.md "S7 Detection quality") --
+  `analyst_confirmed_precision` does not currently back out a closure
+  that happened after conversion.
+- `analyst_confirmed_precision = converted / (converted + dismissed)`,
+  `null` when that denominator is 0 (nothing to judge the rule on yet
+  -- never reported as `0`, which would misleadingly read as "this
+  rule is bad").
+- Read access matches `GET /rules` (owner or security_manager, not
+  locked to owner-only); platform accounts get `403
+  platform_admin_not_supported`.
+- For the SYNTHETIC confusion matrix (TP/TN/FP/FN against labelled
+  attack scenarios through the real detection pipeline), see
+  `backend/scripts/detection_eval.py` and the generated
+  `docs/reports/detection-quality.md` -- a different, complementary
+  measurement from this endpoint's real production data.
+
 ### Detection error code reference
 
 | Code | Status | Where |
