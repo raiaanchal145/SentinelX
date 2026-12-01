@@ -16,13 +16,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.audit import write_audit_log
 from app.database import get_db
 from app.models import AccountEmail, ActorType, Admin, AdminLevel, Invitation, Organization, User
-from app.routers.auth import OrganizationSummaryOut, UserOut
-from app.security import create_access_token, hash_invitation_token, hash_password
+from app.routers.auth import OrganizationSummaryOut, UserOut, _client_ip, _create_user_session, _throttled
+from app.security import hash_invitation_token, hash_password
 from app.validators import is_valid_name_format
 
 router = APIRouter(prefix="/api/v1/invitations", tags=["invitations"])
 
 NOT_FOUND = HTTPException(status_code=404, detail={"code": "invitation_not_found", "message": "This invitation link is invalid or has expired."})
+
+# S9 STEP 4: a light per-IP throttle on accept -- mostly anti-hammering
+# rather than a meaningful brute-force defense, since the invitation
+# token itself is already a 32-byte (256-bit) random value (see
+# generate_invitation_token() in security.py) and single-use, so
+# guessing one is already astronomically infeasible. There's no
+# per-account axis here the way there is for login/2FA/reset: the
+# account doesn't exist yet until this call succeeds.
+ACCEPT_THROTTLE_SECONDS = 3
+_accept_last_attempt_by_ip: dict[str, float] = {}
 
 
 class AcceptInvitationRequest(BaseModel):
@@ -74,6 +84,9 @@ async def validate_invitation(token: str, db: AsyncSession = Depends(get_db)):
 
 @router.post("/accept", response_model=AcceptInvitationResponse)
 async def accept_invitation(payload: AcceptInvitationRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    if _throttled(_client_ip(request), _accept_last_attempt_by_ip, ACCEPT_THROTTLE_SECONDS):
+        raise HTTPException(status_code=429, detail="Too many attempts. Please wait a moment and try again.")
+
     invitation = await _load_valid_invitation(db, payload.token)
 
     full_name = payload.full_name.strip()
@@ -126,7 +139,12 @@ async def accept_invitation(payload: AcceptInvitationRequest, request: Request, 
     await db.refresh(account)
 
     role_value = account.admin_level.value if account_type == "admin" else account.role.value
-    token = create_access_token({"sub": str(account.id), "account_type": account_type, "role": role_value})
+    # S9 STEP 4: issue this first login through the same session-tracked
+    # path every other login uses (_create_user_session), rather than a
+    # bare create_access_token() with no `sid` claim and no Session row
+    # -- the raw token this used to mint could never be revoked or
+    # listed as an active session, unlike a token from /login.
+    token, _ = await _create_user_session(db, account, account_type, request)
 
     organization_out = None
     if account.organization_id is not None:
