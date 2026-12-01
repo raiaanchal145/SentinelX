@@ -193,11 +193,19 @@ async def maybe_auto_incident(
     if not await _gate(db, organization_id, alert):
         return None
 
+    # Captured once, up front: after a SAVEPOINT rollback below (the
+    # concurrent-race path), SQLAlchemy expires every attribute on every
+    # object tracked by the session, alert included -- re-accessing
+    # alert.id past that point would need an async reload and blows up
+    # with MissingGreenlet from a plain sync attribute access. alert_id
+    # never changes, so capturing it now is always safe.
+    alert_id = alert.id
+
     # The common, non-racy case: already linked, nothing to do. Checked
     # up front so the overwhelming majority of calls never touch the
     # SAVEPOINT machinery below.
     already = (
-        await db.execute(select(IncidentAlert).where(IncidentAlert.alert_id == alert.id))
+        await db.execute(select(IncidentAlert).where(IncidentAlert.alert_id == alert_id))
     ).scalar_one_or_none()
     if already is not None:
         return None
@@ -268,7 +276,7 @@ async def maybe_auto_incident(
     except IntegrityError:
         logger.info(
             "auto_incident: alert %s was linked by a concurrent call -- skipping.",
-            alert.id,
+            alert_id,
         )
         return None
 

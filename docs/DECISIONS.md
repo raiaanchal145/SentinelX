@@ -1672,6 +1672,22 @@ ambiguous and needed a documented pick.
   if a future change ever lets severity change post-creation, hooking
   the fold branch too is a one-line addition.
 
+- **The merge endpoint's alert-link move needed a fix too, caught by
+  `test_merge_moves_links_and_marks_duplicate` once actually run
+  against a live database.** `POST /incidents/{id}/merge` used to move
+  each `IncidentAlert` row from the duplicate to the parent by
+  deleting the old row and inserting a new one -- harmless under the
+  old composite `(incident_id, alert_id)` primary key, but the new
+  global unique index on `alert_id` alone means that delete+insert can
+  briefly need two rows for the same `alert_id` within one flush (the
+  insert isn't guaranteed to execute after the delete) and trips the
+  constraint. Fixed by re-pointing the existing row's `incident_id` in
+  place instead -- the same row, never a transient duplicate, and
+  actually the more correct representation of "this link moved to a
+  different incident" to begin with. `IncidentEvent`/`IncidentAsset`
+  links in the same endpoint keep their original delete+insert shape,
+  since neither of those tables got a new uniqueness constraint here.
+
 - **Settings exposed via the existing S5 owner endpoint, not a new
   one.** S5's `GET`/`PATCH /api/v1/organization/ai-settings` is already
   merged (owner-only, validated, audited as `ai_settings.update`), so

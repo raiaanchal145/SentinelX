@@ -1579,7 +1579,15 @@ async def merge_incident(
     if duplicate.status in (IncidentStatus.false_positive, IncidentStatus.duplicate):
         raise _err("incident_already_closed", "That incident is already closed as a duplicate or false positive.", 409)
 
-    # Move the evidence links.
+    # Move the evidence links. Alerts: re-point incident_id on the SAME
+    # row rather than delete-then-insert. S8a added a unique index on
+    # incident_alerts.alert_id alone (not just the old composite PK), so
+    # delete+insert would briefly need two rows for one alert_id in the
+    # same flush and violate it; re-pointing never creates a duplicate,
+    # transiently or otherwise, and an alert can only ever be linked to
+    # one incident post-S8a anyway, so the old "does the parent already
+    # have it" existing-link branch is now unreachable except as a
+    # safety net.
     for link in (
         await db.execute(select(IncidentAlert).where(IncidentAlert.incident_id == duplicate.id))
     ).scalars().all():
@@ -1589,8 +1597,9 @@ async def merge_incident(
             )
         ).scalar_one_or_none()
         if existing is None:
-            db.add(IncidentAlert(incident_id=incident.id, alert_id=link.alert_id))
-        await db.delete(link)
+            link.incident_id = incident.id
+        else:
+            await db.delete(link)
     for link in (
         await db.execute(select(IncidentEvent).where(IncidentEvent.incident_id == duplicate.id))
     ).scalars().all():

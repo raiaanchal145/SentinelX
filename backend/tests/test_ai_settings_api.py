@@ -34,6 +34,15 @@ async def _owner_token(client, db_session, org):
     return await login(client, admin.email)
 
 
+async def _token_for(client, db_session, *, org, role):
+    """A non-owner org member with the given role -- used by the
+    owner-only permission check below. (This was referenced but never
+    defined -- a pre-existing gap never caught because this suite
+    hadn't been run against a live database before S8a.)"""
+    user = await make_user(db_session, email=f"u-{uuid.uuid4().hex[:8]}@x.io", role=role, organization_id=org.id)
+    return await login(client, user.email)
+
+
 # ---------------------------------------------------------------------------
 # ai-settings extension.
 # ---------------------------------------------------------------------------
@@ -68,8 +77,8 @@ async def test_owner_can_set_auto_ticket_gate_and_low_risk_automation(db_session
         .scalars()
         .all()
     )
-    assert audits[-1].after["auto_ticket_threshold"] == "high"
-    assert audits[-1].before["auto_ticket_threshold"] is None
+    assert audits[-1].details["after"]["auto_ticket_threshold"] == "high"
+    assert audits[-1].details["before"]["auto_ticket_threshold"] is None
 
 
 async def test_explicit_null_clears_auto_ticket_threshold_back_to_off(db_session, client):
@@ -109,8 +118,8 @@ async def test_owner_can_set_auto_incident_gate(db_session, client):
         .scalars()
         .all()
     )
-    assert audits[-1].after["auto_incident_threshold"] == "high"
-    assert audits[-1].before["auto_incident_threshold"] is None
+    assert audits[-1].details["after"]["auto_incident_threshold"] == "high"
+    assert audits[-1].details["before"]["auto_incident_threshold"] is None
 
 
 async def test_explicit_null_clears_auto_incident_threshold_back_to_off(db_session, client):

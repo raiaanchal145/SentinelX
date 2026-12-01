@@ -170,7 +170,7 @@ async def test_upgrade_empty_downgrade_and_upgrade_populated(monkeypatch):
                 await conn.execute(
                     text(
                         "INSERT INTO incidents (id, organization_id, title, severity, status) "
-                        "VALUES (gen_random_uuid(), :org, 'Pre-existing incident', 'high', 'new') RETURNING id"
+                        "VALUES (gen_random_uuid(), :org, 'Pre-existing incident', 'high', 'NEW') RETURNING id"
                     ),
                     {"org": org_id},
                 )
@@ -249,7 +249,7 @@ async def test_upgrade_fails_when_an_alert_is_already_linked_to_two_incidents(mo
                     await conn.execute(
                         text(
                             "INSERT INTO incidents (id, organization_id, title, severity, status) "
-                            "VALUES (gen_random_uuid(), :org, :title, 'high', 'new') RETURNING id"
+                            "VALUES (gen_random_uuid(), :org, :title, 'high', 'NEW') RETURNING id"
                         ),
                         {"org": org_id, "title": title},
                     )
