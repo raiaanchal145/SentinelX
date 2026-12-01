@@ -29,6 +29,7 @@ from app.invite_service import build_invite_link, check_invitation_rate_limit, c
 from app.models import (
     AccountEmail,
     ActorType,
+    Admin,
     AgentRun,
     AuditLog,
     Escalation,
@@ -768,6 +769,28 @@ async def _ai_spend_since(db: AsyncSession, organization_id: uuid.UUID, since: d
     return float(total.scalar_one())
 
 
+async def _last_ai_settings_change(db: AsyncSession, organization_id: uuid.UUID) -> dict | None:
+    """Who/when for the Automation and AI page's "last changed by" line
+    (S5/P24). Only an owner can ever write this endpoint, so the actor
+    is always an Admin -- no need for audit_logs.py's general
+    admin-or-user actor lookup."""
+    entry = (
+        await db.execute(
+            select(AuditLog)
+            .where(AuditLog.organization_id == organization_id, AuditLog.action == "ai_settings.update")
+            .order_by(AuditLog.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if entry is None:
+        return None
+    actor_name = None
+    if entry.actor_id:
+        admin = await db.get(Admin, entry.actor_id)
+        actor_name = admin.name if admin else None
+    return {"actor_name": actor_name, "changed_at": entry.created_at.isoformat() if entry.created_at else None}
+
+
 @router.get("/ai-settings")
 async def get_ai_settings(
     db: AsyncSession = Depends(get_db),
@@ -814,6 +837,7 @@ async def get_ai_settings(
         "auto_ticket_threshold": org_settings.auto_ticket_threshold.value if org_settings and org_settings.auto_ticket_threshold else None,
         "auto_ticket_min_confidence": org_settings.auto_ticket_min_confidence if org_settings else None,
         "low_risk_automation_enabled": bool(org_settings and org_settings.low_risk_automation_enabled),
+        "last_changed": await _last_ai_settings_change(db, scope.organization_id),
     }
 
 

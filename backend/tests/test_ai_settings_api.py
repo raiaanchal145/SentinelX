@@ -102,3 +102,22 @@ async def test_non_owner_cannot_patch_ai_settings(db_session, client):
 
     resp = await client.patch(AI_SETTINGS_BASE, json={"low_risk_automation_enabled": True}, headers=auth(token))
     assert resp.status_code == 403
+
+
+async def test_get_reports_who_and_when_last_changed(db_session, client):
+    org = await make_organization(db_session, name="AI Settings Last Changed Org")
+    db_session.add(OrganizationSettings(organization_id=org.id))
+    await db_session.commit()
+    token = await _owner_token(client, db_session, org)
+
+    before_any_change = await client.get(AI_SETTINGS_BASE, headers=auth(token))
+    assert before_any_change.json()["last_changed"] is None
+
+    patch = await client.patch(AI_SETTINGS_BASE, json={"low_risk_automation_enabled": True}, headers=auth(token))
+    assert patch.status_code == 200, patch.text
+
+    after = await client.get(AI_SETTINGS_BASE, headers=auth(token))
+    last_changed = after.json()["last_changed"]
+    assert last_changed is not None
+    assert last_changed["actor_name"]  # the owner's own admin name
+    assert last_changed["changed_at"]

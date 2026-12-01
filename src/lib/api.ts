@@ -1987,6 +1987,7 @@ export type AiSettings = {
   auto_ticket_threshold: "critical" | "high" | "medium" | "low" | "info" | null
   auto_ticket_min_confidence: number | null
   low_risk_automation_enabled: boolean
+  last_changed: { actor_name: string | null; changed_at: string | null } | null
 }
 
 export type AiSettingsPatch = Partial<{
