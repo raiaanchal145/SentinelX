@@ -24,6 +24,7 @@ import {
   type IncidentStatus,
 } from "../../../lib/api"
 import { apiTriggerIncidentAction } from "../../../lib/approvalsApi"
+import { apiCreateTicketTask, apiListTickets, type PlaybookStep } from "../../../lib/api"
 import { useMe } from "../../../lib/me"
 
 import { ageLabel } from "../components/alertShared"
@@ -87,7 +88,8 @@ function IncidentDetail({ platform = false }: { platform?: boolean }) {
   const [selectedEvent, setSelectedEvent] = useState<IncidentLinkedEvent | null>(null)
 
   // Response action states
-  const [actionTool, setActionTool] = useState<"host.isolate" | "account.disable" | "ip.block" | null>(null)
+  const [actionTool, setActionTool] = useState<"host.isolate" | "account.disable" | "ip.block" | "file.quarantine" | null>(null)
+  const [taskSubmittingOrder, setTaskSubmittingOrder] = useState<number | null>(null)
   const [actionTarget, setActionTarget] = useState("")
   const [actionReason, setActionReason] = useState("")
   const [actionAsAi, setActionAsAi] = useState(false)
@@ -116,7 +118,7 @@ function IncidentDetail({ platform = false }: { platform?: boolean }) {
     load()
   }, [load])
 
-  function openAction(tool: "host.isolate" | "account.disable" | "ip.block") {
+  function openAction(tool: "host.isolate" | "account.disable" | "ip.block" | "file.quarantine") {
     setActionTool(tool)
     setActionReason("")
     setActionAsAi(false)
@@ -128,6 +130,27 @@ function IncidentDetail({ platform = false }: { platform?: boolean }) {
     } else if (tool === "ip.block") {
       const ip = data?.events.find((e) => e.source_ip)?.source_ip || ""
       setActionTarget(ip)
+    } else if (tool === "file.quarantine") {
+      setActionTarget("")
+    }
+  }
+
+  async function requestTicketTaskForStep(step: PlaybookStep) {
+    if (!id) return
+    setTaskSubmittingOrder(step.order)
+    try {
+      const { tickets } = await apiListTickets({ incident_id: id, limit: 1 })
+      const ticket = tickets[0]
+      if (!ticket) {
+        toast.show("Open a ticket for this incident first (Ticket tab), then add this step.", { tone: "danger" })
+        return
+      }
+      await apiCreateTicketTask(ticket.id, { title: step.title, description: step.description })
+      toast.show(`Added "${step.title}" to ticket ${ticket.ticket_number}.`, { tone: "success" })
+    } catch (err) {
+      toast.show(err instanceof ApiError ? err.message : "Could not add the ticket task.", { tone: "danger" })
+    } finally {
+      setTaskSubmittingOrder(null)
     }
   }
 
@@ -151,6 +174,8 @@ function IncidentDetail({ platform = false }: { platform?: boolean }) {
         args = { username: actionTarget.trim(), reason: actionReason.trim() }
       } else if (actionTool === "ip.block") {
         args = { ip_address: actionTarget.trim(), reason: actionReason.trim() }
+      } else if (actionTool === "file.quarantine") {
+        args = { path: actionTarget.trim(), reason: actionReason.trim() }
       }
 
       const res = await apiTriggerIncidentAction(id, {
@@ -452,6 +477,74 @@ function IncidentDetail({ platform = false }: { platform?: boolean }) {
             ),
           },
           {
+            id: "recommended-response",
+            label: "Recommended response",
+            badge:
+              data.recommended_response.length > 0 ? (
+                <span className="ml-1 rounded-full bg-brand px-1.5 py-0.2 text-[10px] font-bold text-white">
+                  {data.recommended_response.length}
+                </span>
+              ) : undefined,
+            content: (
+              <div className="space-y-3">
+                {data.recommended_response.length === 0 ? (
+                  <EmptyState
+                    title="No recommended response"
+                    description="None of this incident's linked alerts matched a covered playbook scenario yet."
+                  />
+                ) : (
+                  <>
+                    <p className="text-xs text-fg-muted">
+                      A deterministic response plan for this incident's detected activity, computed from its linked
+                      alerts -- never from AI, so it's available even when AI is off for this organization.
+                    </p>
+                    {data.recommended_response.map((step) => {
+                      const canRequestApproval = step.risk === "high" && !!step.tool
+                      return (
+                        <div key={step.order} className="rounded-card border border-line bg-surface p-3 text-xs space-y-2">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <span className="font-semibold text-fg-primary">
+                                {step.order}. {step.title}
+                              </span>
+                              <p className="mt-1 text-fg-secondary">{step.description}</p>
+                            </div>
+                            <Badge tone={step.risk === "high" ? "danger" : step.risk === "read_only" ? "neutral" : "brand"}>
+                              {step.risk === "read_only" ? "read-only" : step.risk} risk
+                            </Badge>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-3 text-[11px] text-fg-muted">
+                            <span>Owner: {step.owner_role}</span>
+                            <span className="font-mono">{step.tool ?? "manual task"}</span>
+                          </div>
+                          <div className="flex flex-wrap gap-2 pt-1">
+                            <Button
+                              variant="secondary"
+                              disabled={taskSubmittingOrder === step.order}
+                              onClick={() => void requestTicketTaskForStep(step)}
+                            >
+                              {taskSubmittingOrder === step.order ? "Adding..." : "Create ticket task"}
+                            </Button>
+                            <Button
+                              variant="danger"
+                              disabled={!canRequestApproval}
+                              onClick={() =>
+                                canRequestApproval &&
+                                openAction(step.tool as "host.isolate" | "account.disable" | "ip.block" | "file.quarantine")
+                              }
+                            >
+                              Request approval
+                            </Button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </>
+                )}
+              </div>
+            ),
+          },
+          {
             id: "response",
             label: "Response actions",
             badge:
@@ -593,6 +686,19 @@ function IncidentDetail({ platform = false }: { platform?: boolean }) {
                   value={actionTarget}
                   onChange={(e) => setActionTarget(e.target.value)}
                   placeholder="e.g. 198.51.100.24"
+                  className="w-full rounded-control border border-line bg-surface p-2 text-fg-primary placeholder:text-fg-faint"
+                />
+              </div>
+            )}
+
+            {actionTool === "file.quarantine" && (
+              <div>
+                <label className="block font-medium text-fg-primary mb-1">File Path</label>
+                <input
+                  type="text"
+                  value={actionTarget}
+                  onChange={(e) => setActionTarget(e.target.value)}
+                  placeholder="e.g. C:\Users\alice\Downloads\invoice.pdf.exe"
                   className="w-full rounded-control border border-line bg-surface p-2 text-fg-primary placeholder:text-fg-faint"
                 />
               </div>

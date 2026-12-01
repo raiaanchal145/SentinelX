@@ -1165,6 +1165,20 @@ export type IncidentLinkedAsset = {
   criticality: string
 }
 
+/** One step of a deterministic remediation playbook (S6, app/playbooks.py)
+ * -- never AI-generated, present even when the organization has AI off. */
+export type PlaybookStep = {
+  order: number
+  title: string
+  description: string
+  owner_role: string
+  /** Same three values as an approval's risk_level -- there is no "medium". */
+  risk: "read_only" | "low" | "high"
+  requires_approval: boolean
+  /** An app.ai.tools registry name (e.g. "ip.block"), or null for a manual task. */
+  tool: string | null
+}
+
 export type IncidentDetailResponse = {
   incident: IncidentRow
   /** Transition targets for THIS caller (owner/IT get [], the
@@ -1174,6 +1188,8 @@ export type IncidentDetailResponse = {
   events: IncidentLinkedEvent[]
   assets: IncidentLinkedAsset[]
   duplicate_of: { id: string; title: string; status: string } | null
+  /** [] when nothing on this incident matched a covered playbook scenario. */
+  recommended_response: PlaybookStep[]
   timeline: IncidentTimelineEntry[]
   pending_approvals?: Array<{
     id: string
