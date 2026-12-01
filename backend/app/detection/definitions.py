@@ -25,6 +25,7 @@ threshold/sequence, None for pattern -- pattern matches per event).
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -33,6 +34,36 @@ GROUP_BY_KEYS = ("user", "ip", "host")
 
 WINDOW_MIN_SECONDS = 60
 WINDOW_MAX_SECONDS = 24 * 3600
+
+# S5 (P24) REGEX SAFETY: once an organization can submit its OWN regex
+# (not just a developer-authored built-in rule), a catastrophic pattern
+# like (a+)+ or (.*)* becomes attacker/self-inflicted ReDoS on every
+# event batch the worker evaluates. Three independent guards, all
+# static (no new dependency, no execution timeout):
+#   1. cap the pattern's own length,
+#   2. reject the textbook nested-quantifier shapes outright,
+#   3. cap how much of the EVENT VALUE a regex ever runs against
+#      (below, in condition_matches) -- even a pattern that slips past
+#      guard 2 can only ever backtrack over PATTERN_INPUT_MAX_LENGTH
+#      characters, not an attacker-controlled arbitrarily long field.
+PATTERN_REGEX_MAX_LENGTH = 200
+PATTERN_INPUT_MAX_LENGTH = 2000
+
+# Catches a parenthesized group that itself contains a +/* quantifier,
+# immediately followed by another +/* (or {n,...}) on the group itself
+# -- (a+)+, (.*)* , (a*)+, (ab+)*, (x{2,}){3,} and so on. Heuristic, not
+# exhaustive (nested quantifiers can also hide behind alternation or a
+# backreference), but it rejects every shape this engine's own tests
+# -- and the textbook ReDoS examples -- actually use.
+_QUANTIFIER = r"(?:[+*]|\{\d+,?\d*\})"
+_NESTED_QUANTIFIER_RE = re.compile(r"\([^()]*" + _QUANTIFIER + r"[^()]*\)" + _QUANTIFIER)
+
+
+def has_nested_quantifier(pattern: str) -> bool:
+    """True if `pattern` contains a group-level quantifier wrapped
+    around content that itself has a quantifier -- the shape behind
+    catastrophic regex backtracking."""
+    return bool(_NESTED_QUANTIFIER_RE.search(pattern))
 
 
 class ThresholdDefinition(BaseModel):
@@ -89,6 +120,28 @@ class PatternCondition(BaseModel):
     field: str = Field(min_length=1)
     op: Literal["eq", "contains", "starts_with", "ends_with", "regex"]
     value: str = Field(min_length=1)
+
+    @field_validator("value")
+    @classmethod
+    def _regex_safety(cls, value: str, info) -> str:
+        """REGEX SAFETY (S5/P24): only applies when op == "regex" --
+        `op` is declared before `value` above, so pydantic v2 has
+        already validated it and put it in info.data by the time this
+        runs."""
+        if info.data.get("op") != "regex":
+            return value
+        if len(value) > PATTERN_REGEX_MAX_LENGTH:
+            raise ValueError(f"a regex pattern must be at most {PATTERN_REGEX_MAX_LENGTH} characters")
+        if has_nested_quantifier(value):
+            raise ValueError(
+                "this regex has a nested quantifier (e.g. (a+)+ or (.*)*) and can run "
+                "catastrophically slow on the wrong input -- simplify it"
+            )
+        try:
+            re.compile(value)
+        except re.error as exc:
+            raise ValueError(f"invalid regex: {exc}") from exc
+        return value
 
 
 class PatternDefinition(BaseModel):
@@ -172,10 +225,14 @@ def condition_matches(event: dict[str, Any], condition: PatternCondition) -> boo
     if condition.op == "ends_with":
         return actual.endswith(expected)
     if condition.op == "regex":
-        import re
-
+        # REGEX SAFETY guard 3: never run a regex against more than
+        # PATTERN_INPUT_MAX_LENGTH characters of the actual event
+        # value, no matter how the pattern itself got validated (a
+        # built-in rule's regex is developer-authored and trusted, but
+        # the VALUE it runs against is still attacker-controlled event
+        # data, e.g. a process command line).
         try:
-            return re.search(expected, actual) is not None
+            return re.search(expected, actual[:PATTERN_INPUT_MAX_LENGTH]) is not None
         except re.error:
             return False  # an invalid regex in a definition matches nothing
     return False

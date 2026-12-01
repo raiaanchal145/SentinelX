@@ -1,19 +1,7 @@
-import EmptyState from "../../../components/EmptyState"
-import DemoDataChip from "../../../components/shared/DemoDataChip"
+import AuditLogTable from "../../audit/AuditLogTable"
 
 function ManagerAudit() {
-  return (
-    <div className="space-y-4">
-      <div className="flex justify-end">
-        <DemoDataChip />
-      </div>
-
-      <EmptyState
-        title="Audit"
-        description="A read-only view of the audit log will appear here."
-      />
-    </div>
-  )
+  return <AuditLogTable canExport={false} />
 }
 
 export default ManagerAudit

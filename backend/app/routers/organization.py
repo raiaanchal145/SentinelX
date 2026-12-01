@@ -29,9 +29,11 @@ from app.invite_service import build_invite_link, check_invitation_rate_limit, c
 from app.models import (
     AccountEmail,
     ActorType,
+    Admin,
     AgentRun,
     AuditLog,
     Escalation,
+    EventSeverity,
     Invitation,
     Organization,
     OrganizationModule,
@@ -728,8 +730,21 @@ class AiSettingsPatchRequest(BaseModel):
     # None = "clear my explicit cap, use the platform default" -- a cap
     # of 0 is meaningful ("spend nothing") and must stay distinct from
     # NULL ("use default"), mirroring the P13 threshold-columns rule.
+    # S5: actually honoring that distinction requires checking
+    # model_fields_set (see patch_ai_settings below) -- `is not None`
+    # alone can never tell "omitted" from "explicitly sent null".
     ai_daily_cost_cap_usd: float | None = None
     ai_monthly_cost_cap_usd: float | None = None
+    # S5 (P24): auto-ticket gate and the low-risk-automation toggle.
+    # Both auto_ticket_* columns NULL disables the feature entirely
+    # (docs/DECISIONS.md "S8a" / organization_settings model docstring);
+    # either can be cleared back to NULL the same way as the cost caps.
+    auto_ticket_threshold: EventSeverity | None = None
+    auto_ticket_min_confidence: float | None = None
+    # Fails closed: False is the column default, and app/ai/policy.py's
+    # low-risk path requires it True before any low-risk AI action can
+    # auto-execute instead of waiting for manager approval.
+    low_risk_automation_enabled: bool | None = None
 
 
 async def _org_module_row(db: AsyncSession, organization_id: uuid.UUID, key: str) -> OrganizationModule | None:
@@ -752,6 +767,28 @@ async def _ai_spend_since(db: AsyncSession, organization_id: uuid.UUID, since: d
         )
     )
     return float(total.scalar_one())
+
+
+async def _last_ai_settings_change(db: AsyncSession, organization_id: uuid.UUID) -> dict | None:
+    """Who/when for the Automation and AI page's "last changed by" line
+    (S5/P24). Only an owner can ever write this endpoint, so the actor
+    is always an Admin -- no need for audit_logs.py's general
+    admin-or-user actor lookup."""
+    entry = (
+        await db.execute(
+            select(AuditLog)
+            .where(AuditLog.organization_id == organization_id, AuditLog.action == "ai_settings.update")
+            .order_by(AuditLog.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if entry is None:
+        return None
+    actor_name = None
+    if entry.actor_id:
+        admin = await db.get(Admin, entry.actor_id)
+        actor_name = admin.name if admin else None
+    return {"actor_name": actor_name, "changed_at": entry.created_at.isoformat() if entry.created_at else None}
 
 
 @router.get("/ai-settings")
@@ -795,6 +832,12 @@ async def get_ai_settings(
         },
         "spent_today_usd": await _ai_spend_since(db, scope.organization_id, now.replace(hour=0, minute=0, second=0, microsecond=0)),
         "spent_this_month_usd": await _ai_spend_since(db, scope.organization_id, now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)),
+        # S5 (P24): no platform-level fallback for these three -- NULL
+        # just means "off", not "use some default".
+        "auto_ticket_threshold": org_settings.auto_ticket_threshold.value if org_settings and org_settings.auto_ticket_threshold else None,
+        "auto_ticket_min_confidence": org_settings.auto_ticket_min_confidence if org_settings else None,
+        "low_risk_automation_enabled": bool(org_settings and org_settings.low_risk_automation_enabled),
+        "last_changed": await _last_ai_settings_change(db, scope.organization_id),
     }
 
 
@@ -825,26 +868,54 @@ async def patch_ai_settings(
                 status_code=403,
             )
 
+    # model_fields_set: which keys the client actually sent -- an
+    # explicit null clears a nullable column back to "off"/"use the
+    # platform default"; a field simply absent is left untouched.
+    # `is not None` alone can never tell the two apart (see
+    # AiSettingsPatchRequest's comment) -- this was already stated as
+    # the intent for the cost caps but not actually implemented before
+    # S5; fixed here alongside the two new nullable columns that need
+    # the same clear-to-off behavior.
+    provided = payload.model_fields_set
+
     for field in ("ai_daily_cost_cap_usd", "ai_monthly_cost_cap_usd"):
         value = getattr(payload, field)
         if value is not None and value < 0:
             raise _err("invalid_cost_cap", f"{field} must be >= 0 (0 means 'spend nothing').")
+    if "auto_ticket_min_confidence" in provided and payload.auto_ticket_min_confidence is not None:
+        if not (0.0 <= payload.auto_ticket_min_confidence <= 1.0):
+            raise _err("invalid_confidence", "auto_ticket_min_confidence must be between 0 and 1.")
+
+    def _threshold_value(settings_row: OrganizationSettings) -> str | None:
+        return settings_row.auto_ticket_threshold.value if settings_row.auto_ticket_threshold else None
 
     before = {
         "ai_enabled": org_settings.ai_enabled,
         "ai_daily_cost_cap_usd": org_settings.ai_daily_cost_cap_usd,
         "ai_monthly_cost_cap_usd": org_settings.ai_monthly_cost_cap_usd,
+        "auto_ticket_threshold": _threshold_value(org_settings),
+        "auto_ticket_min_confidence": org_settings.auto_ticket_min_confidence,
+        "low_risk_automation_enabled": org_settings.low_risk_automation_enabled,
     }
     if payload.ai_enabled is not None:
         org_settings.ai_enabled = payload.ai_enabled
-    if payload.ai_daily_cost_cap_usd is not None:
+    if "ai_daily_cost_cap_usd" in provided:
         org_settings.ai_daily_cost_cap_usd = payload.ai_daily_cost_cap_usd
-    if payload.ai_monthly_cost_cap_usd is not None:
+    if "ai_monthly_cost_cap_usd" in provided:
         org_settings.ai_monthly_cost_cap_usd = payload.ai_monthly_cost_cap_usd
+    if "auto_ticket_threshold" in provided:
+        org_settings.auto_ticket_threshold = payload.auto_ticket_threshold
+    if "auto_ticket_min_confidence" in provided:
+        org_settings.auto_ticket_min_confidence = payload.auto_ticket_min_confidence
+    if payload.low_risk_automation_enabled is not None:
+        org_settings.low_risk_automation_enabled = payload.low_risk_automation_enabled
     after = {
         "ai_enabled": org_settings.ai_enabled,
         "ai_daily_cost_cap_usd": org_settings.ai_daily_cost_cap_usd,
         "ai_monthly_cost_cap_usd": org_settings.ai_monthly_cost_cap_usd,
+        "auto_ticket_threshold": _threshold_value(org_settings),
+        "auto_ticket_min_confidence": org_settings.auto_ticket_min_confidence,
+        "low_risk_automation_enabled": org_settings.low_risk_automation_enabled,
     }
 
     await audit_from_scope(

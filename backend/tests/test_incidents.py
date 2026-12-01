@@ -418,7 +418,11 @@ async def test_managed_org_routing(db_session, client):
 
 async def test_in_house_org_routing(db_session, client):
     """In-house org: own soc_analyst writes; a soc_analyst of ANOTHER
-    in-house org gets 404; auditor (no incidents module) is 403."""
+    in-house org gets 404. (The auditor's incidents access -- read-only,
+    granted in S4 -- has its own dedicated coverage below in
+    test_auditor_reads_but_every_write_is_forbidden; before S4 this test
+    also asserted the auditor got 403 here, back when the role had no
+    `incidents` module access at all.)"""
     org_a = await make_organization(db_session, soc_mode=SocMode.in_house, name="A")
     org_b = await make_organization(db_session, soc_mode=SocMode.in_house, name="B")
 
@@ -432,10 +436,6 @@ async def test_in_house_org_routing(db_session, client):
         f"/api/v1/incidents/{incident['id']}/transition", json=_transition("TRIAGED"), headers=auth(token_b)
     )
     assert resp.status_code == 404
-
-    auditor_token = await _token_for(client, db_session, org=org_a, role=UserRole.auditor)
-    resp = await client.get("/api/v1/incidents", headers=auth(auditor_token))
-    assert resp.status_code == 403  # module gate: auditor has no incidents module
 
 
 # ---------------------------------------------------------------------------
@@ -916,3 +916,71 @@ async def test_managed_org_oversight_sees_shared_timeline_only(db_session, clien
     detail = await client.get(f"/api/v1/incidents/{ih_incident['id']}", headers=auth(ih_owner_token))
     comments = [t for t in detail.json()["timeline"] if t["entry_type"] == "comment"]
     assert {c["description"] for c in comments} == {"internal note in-house"}
+
+
+# ---------------------------------------------------------------------------
+# S4: auditor gets read-only incident visibility (no write carve-out at
+# all, unlike security_manager's single ESCALATED exception).
+# ---------------------------------------------------------------------------
+
+
+async def test_auditor_reads_but_every_write_is_forbidden(db_session, client):
+    org = await make_organization(db_session, soc_mode=SocMode.in_house)
+    analyst_token = await _token_for(client, db_session, org=org, role=UserRole.soc_analyst)
+    incident = await _create_incident(client, analyst_token, org=org)
+
+    auditor_token = await _token_for(client, db_session, org=org, role=UserRole.auditor)
+
+    # Read access: list and detail both work.
+    listing = await client.get("/api/v1/incidents", headers=auth(auditor_token))
+    assert listing.status_code == 200, listing.text
+    assert any(i["id"] == incident["id"] for i in listing.json()["incidents"])
+
+    detail = await client.get(f"/api/v1/incidents/{incident['id']}", headers=auth(auditor_token))
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["allowed_next_states"] == []  # no write at all, not even ESCALATED
+
+    # Every write: 403, including both PATCH and POST -- unlike
+    # security_manager there is no ESCALATED carve-out for the auditor.
+    patch = await client.patch(
+        f"/api/v1/incidents/{incident['id']}", json={"title": "renamed"}, headers=auth(auditor_token)
+    )
+    assert patch.status_code == 403
+    assert patch.json()["detail"]["code"] == "incident_write_not_allowed"
+
+    # ESCALATED isn't a legal transition from NEW (INCIDENT_TRANSITIONS),
+    # so move the incident to TRIAGED first (as the actual writer) --
+    # otherwise the state-machine's own 409 would fire before the
+    # role/write check ever runs, proving nothing about the auditor.
+    triage = await client.post(
+        f"/api/v1/incidents/{incident['id']}/transition",
+        json=_transition("TRIAGED"),
+        headers=auth(analyst_token),
+    )
+    assert triage.status_code == 200, triage.text
+
+    transition = await client.post(
+        f"/api/v1/incidents/{incident['id']}/transition",
+        json=_transition("ESCALATED"),
+        headers=auth(auditor_token),
+    )
+    assert transition.status_code == 403
+    assert transition.json()["detail"]["code"] == "incident_write_not_allowed"
+
+    comment = await client.post(
+        f"/api/v1/incidents/{incident['id']}/comments",
+        json={"body": "auditor cannot comment", "visibility": "shared"},
+        headers=auth(auditor_token),
+    )
+    assert comment.status_code == 403
+
+
+async def test_auditor_without_incidents_module_cross_org_is_still_isolated(db_session, client):
+    org_a = await make_organization(db_session, soc_mode=SocMode.in_house)
+    org_b = await make_organization(db_session, soc_mode=SocMode.in_house)
+    analyst_token = await _token_for(client, db_session, org=org_a, role=UserRole.soc_analyst)
+    incident = await _create_incident(client, analyst_token, org=org_a)
+
+    auditor_b_token = await _token_for(client, db_session, org=org_b, role=UserRole.auditor)
+    resp = await client.get(f"/api/v1/incidents/{incident['id']}", headers=auth(auditor_b_token))
+    assert resp.status_code == 404

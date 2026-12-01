@@ -255,6 +255,59 @@ BUILTIN_RULES: list[BuiltinRule] = [
             "become incidents; the IP is the pivot for blocking and scoping."
         ),
     ),
+    # --- S6: email analysis (app/email_analysis.py) -----------------------
+    # Both match on "raw.analysis_verdict"/"raw.analysis_signals" -- the
+    # flat, one-level-deep fields app/worker/parsers.py's email.received
+    # branch writes into security_events.raw_data (event_field() only
+    # resolves one dict level past "raw." -- see app/detection/definitions.py).
+    # There is no numeric comparator in PatternCondition.op, so "score >= 70"
+    # is expressed as verdict == "malicious", which analyze_email defines as
+    # exactly that threshold (or any single strong indicator, e.g. a
+    # disguised executable attachment, regardless of score).
+    BuiltinRule(
+        builtin_id="phishing-email-detected",
+        name="Phishing email detected",
+        description=(
+            "An ingested email scored 'malicious' by the email analyzer "
+            "(score 70+, or a single strong indicator such as a look-alike "
+            "domain or a disguised executable attachment)."
+        ),
+        rule_type=DetectionRuleType.pattern,
+        condition=PatternDefinition(
+            match=[
+                PatternCondition(field="event_type", op="eq", value="email.received"),
+                PatternCondition(field="raw.analysis_verdict", op="eq", value="malicious"),
+            ],
+        ).model_dump(),
+        severity=EventSeverity.high,
+        mitre_technique="T1566",
+        why_it_matters=(
+            "Phishing is the most common initial-access vector; a malicious verdict "
+            "means multiple independent spoofing/URL/attachment signals agreed."
+        ),
+    ),
+    BuiltinRule(
+        builtin_id="suspicious-email-risky-attachment",
+        name="Suspicious email with risky attachment",
+        description=(
+            "An ingested email carries an attachment signal (executable, script/macro, "
+            "double extension, or a password-protected archive hint) from the email "
+            "analyzer, whether or not the overall email reached a malicious verdict."
+        ),
+        rule_type=DetectionRuleType.pattern,
+        condition=PatternDefinition(
+            match=[
+                PatternCondition(field="event_type", op="eq", value="email.received"),
+                PatternCondition(field="raw.analysis_signals", op="contains", value="attachment_"),
+            ],
+        ).model_dump(),
+        severity=EventSeverity.medium,
+        mitre_technique="T1566.001",
+        why_it_matters=(
+            "Attachment-based delivery is the step right before execution; catching it "
+            "here is earlier than waiting for the process it spawns."
+        ),
+    ),
 ]
 
 BUILTIN_BY_ID: dict[str, BuiltinRule] = {rule.builtin_id: rule for rule in BUILTIN_RULES}

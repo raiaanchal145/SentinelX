@@ -1050,6 +1050,13 @@ async def get_incident(
     mode_for_filter, _ = await _incident_visibility(db, scope)
     is_owner = scope.account_type == "admin" and scope.role == AdminLevel.organization_admin.value
     is_security_manager = scope.role == UserRole.security_manager.value
+    # S4: the auditor is read-only in every sense -- _require_incident_write()
+    # rejects every write for this role with no carve-out at all (unlike
+    # security_manager's one ESCALATED exception) -- so it belongs in the
+    # same empty-list bucket as the owner and IT's shared window, below.
+    # Unreachable before S4 (the role had no `incidents` module access at
+    # all, so this endpoint 403'd before ever computing this list).
+    is_auditor = scope.role == UserRole.auditor.value
     managed_oversight = False
     if (is_owner or is_security_manager) and mode_for_filter == "orgs":
         org_row = await db.get(Organization, incident.organization_id)
@@ -1070,7 +1077,7 @@ async def get_incident(
     allowed_next: list[str] = sorted(
         s.value for s in INCIDENT_TRANSITIONS.get(incident.status, set())
     )
-    if is_owner or mode_for_filter == "it_shared":
+    if is_owner or is_auditor or mode_for_filter == "it_shared":
         allowed_next = []
     elif is_security_manager:
         allowed_next = [s for s in allowed_next if s == IncidentStatus.escalated.value]
@@ -1097,6 +1104,12 @@ async def get_incident(
         parent_row = await db.get(Incident, incident.duplicate_of_id)
         if parent_row is not None:
             parent = {"id": str(parent_row.id), "title": parent_row.title, "status": parent_row.status.value}
+
+    # S6 Part B2: deterministic, never calls AI -- available even when
+    # the organization has AI off/disabled entirely (app/playbooks.py).
+    from app.playbooks import get_recommended_response_for_incident
+
+    recommended_response = await get_recommended_response_for_incident(db, incident)
 
     return {
         "incident": _row(incident),
@@ -1132,6 +1145,7 @@ async def get_incident(
             for a in linked_assets
         ],
         "duplicate_of": parent,
+        "recommended_response": recommended_response,
         "pending_approvals": [
             {
                 "id": str(pa.id),

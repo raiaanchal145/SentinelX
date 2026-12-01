@@ -762,7 +762,7 @@ is 404 `incident_not_found`.
 | Method & path | Notes |
 |---|---|
 | `GET /` | Filters: `status`, `severity`, `assignee` ("me" or an account id), `asset_id`, `time_from`/`time_to` (on `opened_at`), `organization_id` (platform roles; invisible id 404). Keyset cursor on `(opened_at DESC, id DESC)`; rows carry `alert_count` and `open_ticket` (the incident's OPEN remediation ticket as `{id, ticket_number, status, priority}`, absent when none is open; resolved/closed tickets do not count). |
-| `GET /{id}` | The incident plus `alerts`, `events`, `assets`, `duplicate_of`, the full `timeline`, and `allowed_next_states` -- the transition map's row for the incident's status, filtered to what THIS caller may do: a writer sees the full list, the security_manager sees `["ESCALATED"]` (their one write, both soc modes), and read-only callers (owner oversight, the IT developer's shared window) see `[]` so a UI can render its action buttons straight from this field. |
+| `GET /{id}` | The incident plus `alerts`, `events`, `assets`, `duplicate_of`, the full `timeline`, `allowed_next_states`, and `recommended_response` (S6: the deterministic playbook for this incident's linked alerts -- see "Remediation playbooks" below -- `[]` when nothing on it matched a covered scenario; never AI-generated, present even when the organization has AI off) -- the transition map's row for the incident's status, filtered to what THIS caller may do: a writer sees the full list, the security_manager sees `["ESCALATED"]` (their one write, both soc modes), and read-only callers (owner oversight, the IT developer's shared window) see `[]` so a UI can render its action buttons straight from this field. |
 | `PATCH /{id}` | `title`, `description`, `severity`, `assigned_account_type`+`assigned_account_id` (assignee validated by soc mode: a managed org's incidents assign to assigned platform SOC analysts, an in-house org's to its own soc_analyst users; unknown id 404 `assignee_not_found`, wrong role 422 `assignee_not_in_scope`). No-op changes write nothing. |
 | `POST /{id}/transition` | The one state-change door (table above). |
 | `POST /{id}/links` | `{action: add\|remove, alert_id | event_id | asset_id}` -- exactly one target (400 `link_target_required`); every row must belong to the incident's organization (404). Adding an asset with no primary asset set makes it primary. |
@@ -1219,6 +1219,129 @@ All times are `app.timeutils.utcnow()`/`parse_query_time()` -- never a bare `dat
 | `GET /api/v1/reports/{id}/csv` | `reports` module (read) | CSV download of the saved snapshot; audited `report.export`. |
 
 
+## Audit logs: `/api/v1/audit-logs` (S3)
+
+Read-only, filtered access to the append-only `audit_logs` table (writers
+are `app/audit.py` `write_audit_log`/`audit_from_scope`, called from
+every other router -- there is no write/edit endpoint here at all).
+
+**Access**: `audit_logs` module. `security_manager` has `read`;
+`auditor` has `write`, which for this API means "may call
+`/export`" -- there is nothing to actually write. The organization
+owner (`organization_admin`) has `write` through the usual
+effective-access calculation. `soc_analyst` and `it_developer` have no
+`audit_logs` module entry at all -- `403 module_not_available`.
+`super_admin` and `platform_soc_analyst` bypass the module check
+entirely (same as every other `require_module` gate); `platform_soc_analyst`
+is then scoped to `soc_visible_organization_ids()` same as SOC/reports.
+
+**Scoping**: an organization account always sees only its own
+organization, regardless of `?organization_id=` (404
+`audit_log_scope_not_found` if it names a different org).
+`platform_soc_analyst` sees only its assigned, `soc_mode=managed`,
+`status=active` organizations. `super_admin` sees every organization
+unless `?organization_id=` narrows to one.
+
+**Filters** (both endpoints): `action` (prefix match), `q` (free-text
+substring match on `action`), `actor_type`, `actor_id`, `target_type`,
+`target_id`, `time_from`/`time_to` (via `app.timeutils.parse_query_time`,
+inclusive on both ends).
+
+**Pagination** (`GET /api/v1/audit-logs` only): keyset, ordered
+`created_at DESC, id DESC` -- the same opaque base64 `cursor`/`next_cursor`
+convention as `GET /api/v1/notifications`. `limit` defaults to 50, max 200.
+
+**Actor resolution**: each row's `actor_name`/`actor_role` are resolved
+with one batched query per actor table (never one query per row) --
+`admin`/`user` actor rows look up `Admin`/`User` by `actor_id`;
+`ai_agent` is always `"AI Agent"`/`"ai_agent"`, `system` is always
+`"System"`/`"system"`.
+
+**Redaction**: `details` is never returned raw. Any key whose name
+contains (case-insensitively) `password`, `token`, `secret`, `key`,
+`code`, `hash`, or `authorization` is replaced with `"[redacted]"`
+(recursively, through nested objects/arrays); any string value over
+500 characters is truncated with a `"...[truncated]"` suffix. Applied
+identically to the JSON response and the CSV export.
+
+**Export** (`GET /api/v1/audit-logs/export`): same filters, CSV, hard
+capped at 10,000 rows -- `413 audit_export_too_large` beyond that
+rather than a silently-truncated file. Writes its own audit row
+(`audit_log.export`, `details.after` holding the filters used and the
+row count -- never the exported rows themselves).
+
+| Method & Path | Scope | Notes |
+|---|---|---|
+| `GET /api/v1/audit-logs` | `audit_logs` module (read) | Filtered, keyset-paginated. Returns `{entries: [...], next_cursor}`. |
+| `GET /api/v1/audit-logs/export` | `audit_logs` module (write) | Same filters as CSV; 10,000-row cap; audited `audit_log.export`. |
+
+## Overview stats: `/api/v1/stats/manager-overview` and `/api/v1/stats/auditor-overview` (S4)
+
+Both are the only `GET` endpoints in this API that are module-gated per
+*section* rather than per endpoint: neither requires a single module
+through `require_module()`. Instead, each depends only on `org_scope`,
+computes the caller's full effective modules once (reusing
+`app.access.get_effective_access`), and includes a section in the
+response if and only if the caller's effective modules cover it.
+
+**A missing module means the section is omitted from the JSON body,
+never a 403.** This is deliberate (see `docs/DECISIONS.md` "S4
+Overviews"): the whole point of an overview page is that a `security_manager`
+without `it_tickets`, or an `auditor` without `incidents`, still gets a
+200 with whatever they can see, not an all-or-nothing gate on a page
+that is supposed to show several independent things at once. Tested in
+`backend/tests/test_stats_overview.py` with `UserRole.it_developer`
+(only `assets`/`it_tickets`/`device_agents` by default) proving the
+other sections are absent, not erroring.
+
+**Access**: both endpoints require a single-organization account
+(an owner/`organization_admin`, or any `users` role) via `org_scope`.
+A platform account (`super_admin`/`platform_soc_analyst`, whose
+`organization_id` is always `None`) gets `400 organization_required`
+-- `get_effective_access()` must never be called for them (see its own
+docstring), so this check runs before it. No token is `401` as usual.
+
+**GET /manager-overview** sections:
+- `approvals` (module `approvals`): `pending_count` and the 5 oldest
+  pending approvals (`id`, `action_type`, `risk_level`,
+  `requested_by_type`, `created_at`), oldest first.
+- `incidents` (module `incidents`): `open_by_severity` (a map of
+  severity to count, excluding `CLOSED_INCIDENT_STATUSES` -- resolved,
+  closed, false_positive, duplicate) and `critical_or_high_open_count`
+  (the sum of the `critical` and `high` buckets).
+- `tickets` (module `it_tickets`): `at_risk_count` and `breached_count`
+  (both excluding `CLOSED_TICKET_STATUSES`, reusing the same worker-stamped
+  `sla_at_risk`/`sla_breached` booleans the SLA job sets -- never
+  recomputed live), and `workload` (open ticket count per assignee, top
+  5, descending).
+- `ai_usage` (module `ai_agents`, **and** only when the organization's
+  `OrganizationSettings.ai_enabled` is true): `spend_this_month_usd`
+  (sum of `AgentRun.cost_usd` since the first of the current month) and
+  `monthly_cap_usd`. Omitted when AI is enabled at the module level but
+  off for the organization -- the module check alone is not enough.
+
+**GET /auditor-overview** sections:
+- `audit_activity` (module `audit_logs`): `last_24h` and `last_7d`
+  counts, and the 5 most frequent `action` values in the last 7 days
+  with their counts.
+- `privileged_actions_7d` (module `audit_logs`, same section as
+  `audit_activity` -- always present/absent together): the audit rows
+  in the last 7 days whose `action` is one of `reports.PRIVILEGED_ACTIONS`
+  (access changes, approval decisions, device revokes, report exports),
+  newest first, capped at `PRIVILEGED_ACTIONS_OVERVIEW_LIMIT` (50) --
+  an overview card, not a substitute for the paginated `/audit-logs`.
+- `incidents_by_status` (module `incidents`): a map of every
+  `IncidentStatus` value present to its count, organization-wide (not
+  windowed -- unlike `audit_activity`, a compliance view of "where do
+  things stand" wants the whole lifecycle, not just the last 7 days).
+- `asset_count` (module `assets`): count of non-retired assets.
+
+| Method & Path | Scope | Notes |
+|---|---|---|
+| `GET /api/v1/stats/manager-overview` | `org_scope`; each section independently needs `approvals`/`incidents`/`it_tickets`/`ai_agents` | Never 403s for a missing module -- omits that section. `400 organization_required` for a platform account. |
+| `GET /api/v1/stats/auditor-overview` | `org_scope`; each section independently needs `audit_logs`/`incidents`/`assets` | Same omission rule. `400 organization_required` for a platform account. |
+
+
 ## Error code reference (structured-detail endpoints only)
 
 | Code | Status | Where |
@@ -1261,8 +1384,169 @@ All times are `app.timeutils.utcnow()`/`parse_query_time()` -- never a bare `dat
 | `assignee_not_found` | 404 | `admin_oversight.py`: platform SOC analyst account not found or inactive |
 | `alert_not_found` / `incident_not_found` | 404 | `admin_oversight.py`: target alert or incident not found |
 | `report_scope_not_found` | 404 | `reports.py`: `organization_id` not visible to the caller |
-| `organization_required` | 400 | `reports.py`: `/generate` needs exactly one resolved organization |
+| `organization_required` | 400 | `reports.py`: `/generate` needs exactly one resolved organization; `stats.py`: `/manager-overview`/`/auditor-overview` need a single-organization account, not a platform-wide one |
 | `invalid_report_type` | 400 | `reports.py`: `report_type` not one of incident/management/sla/audit |
 | `invalid_time_range` | 400 | `reports.py`: `date_from > date_to`, or a window over 366 days, or an unparseable date |
 | `report_type_not_allowed_for_role` | 403 | `reports.py`: `auditor` requested `management` or `sla` |
 | `report_not_found` | 404 | `reports.py`: unknown report id or cross-tenant attempt |
+| `audit_log_scope_not_found` | 404 | `audit_logs.py`: `organization_id` not visible to the caller |
+| `audit_export_too_large` | 413 | `audit_logs.py`: filtered export would exceed 10,000 rows |
+| `invalid_cursor` | 400 | `audit_logs.py` / `notifications.py`: malformed pagination cursor |
+
+## AI settings, custom detection rules, assignment rules, SLA policies (S5/P24)
+
+**`GET`/`PATCH /api/v1/organization/ai-settings`** (owner-only, unchanged
+gate): now also carries `auto_ticket_threshold` (an `EventSeverity`
+value or `null`), `auto_ticket_min_confidence` (0-1 or `null`), and
+`low_risk_automation_enabled` (bool, default `false`, fails closed).
+Both `auto_ticket_*` columns `null` disables auto-ticketing entirely.
+An explicit `null` in the PATCH body clears a nullable field back to
+"off"/"use the platform default" (checked via `model_fields_set`, not
+`is not None` -- the cost caps' own existing doc comment already
+claimed this but the code didn't actually do it before this
+milestone). `GET` also returns `last_changed: {actor_name, changed_at}
+| null` -- the most recent `ai_settings.update` audit row for this
+organization, since the owner is always the actor here.
+
+**`POST`/`PATCH`/`DELETE /api/v1/detection/rules`{,`/{id}`}**:
+organization-owned custom rules only -- **owner (organization_admin)
+only**, a narrower gate than the existing
+`PATCH /rules/{id}/enabled` toggle (owner **or** security_manager).
+`rule_type` is `threshold` or `pattern` only (sequence rules stay
+built-in-only); `condition` is validated against
+`app/detection/definitions.py`'s matching Pydantic model. Limits: 50
+custom rules per organization, name 3-150 chars, MITRE id format
+`T####` or `T####.###`, `dedup_window_seconds` 60-86400. `rule_type`
+is not editable via `PATCH` -- delete and recreate instead. A built-in
+rule or another organization's rule 404s on `PATCH`/`DELETE` here,
+exactly like a nonexistent id. Every write is audited
+(`detection_rule.create`/`.update`/`.delete`) with before/after.
+
+REGEX SAFETY (`app/detection/definitions.py`): a `PatternCondition`
+with `op: "regex"` is capped at 200 characters and rejected if it has
+a nested quantifier (`has_nested_quantifier`, e.g. `(a+)+`, `(.*)*`).
+Independently, `condition_matches()` now caps the actual event value a
+regex ever runs against to 2000 characters, for every rule
+(built-in or custom) -- the pattern can be trusted once validated, the
+attacker-controlled event data it runs against can't be.
+
+**`GET /api/v1/detection/rules`**: each row now also carries
+`hits_7d` -- this organization's `rule_hits` count for that rule in
+the last 7 days (always 0 for a brand-new rule).
+
+**`POST /api/v1/detection/rules/test-dry-run`**: owner-only (same
+`require_custom_rule_write` gate as create/edit/delete -- only the
+owner can ever reach the create/edit form this button lives in, so the
+backend gate matches). Body: `{rule_type, condition}` (a draft, not
+yet created). Evaluates it against the organization's last 500
+`security_events` with the existing pure `evaluate()` function and
+returns `{events_considered, match_count, matches: [{group_key,
+event_count}, ...][:20]}`. Side-effect free: never writes a `RuleHit`,
+never creates a `DetectionRule` row, never touches the real
+`detection:window:*` state in Redis.
+
+No rule cache exists to invalidate: `app/detection/engine.py`'s
+`_enabled_rules()` already queries `detection_rules` fresh on every
+batch, so a new or edited custom rule is visible on the very next
+event batch with no worker restart.
+
+**`GET /api/v1/assignment-rules/teams`**: owner or security_manager
+(same gate as the assignment rules themselves). `{teams: [{id,
+name}]}`, this organization only -- added because
+`GET /organization/teams` is owner-only and the Assignment rules
+page's team picker needs security_manager access too.
+
+**`GET /api/v1/sla-policies`**: owner or security_manager, org-scoped.
+`{sla_policies: [{id, priority, acknowledge_minutes, resolve_minutes,
+business_hours_only, created_at}], editable: false}`. READ-ONLY -- no
+write endpoint exists for `sla_policies` (see `docs/DECISIONS.md` "S5
+SLA policies scope"); `editable` is always `false` today so the
+frontend has an explicit signal rather than inferring it from the
+absence of a PATCH route.
+
+| Method & Path | Scope | Notes |
+|---|---|---|
+| `GET`/`PATCH /api/v1/organization/ai-settings` | owner-only | Now also auto-ticket gate + low-risk-automation + last_changed |
+| `POST /api/v1/detection/rules` | owner-only | Create a custom rule; 400 `custom_rule_limit_reached` past 50/org |
+| `PATCH`/`DELETE /api/v1/detection/rules/{id}` | owner-only | Custom rules only; 404 for a built-in or another org's rule |
+| `POST /api/v1/detection/rules/test-dry-run` | owner-only | Side-effect free |
+| `GET /api/v1/assignment-rules/teams` | owner or security_manager | id/name only |
+| `GET /api/v1/sla-policies` | owner or security_manager | Read-only; no PATCH exists |
+
+### New error codes
+
+| Code | Status | Where |
+|---|---|---|
+| `custom_rule_write_required` | 403 | `detection.py`: non-owner attempted POST/PATCH/DELETE on `/rules` |
+| `custom_rule_limit_reached` | 400 | `detection.py`: organization already has 50 custom rules |
+| `invalid_confidence` | 400 | `organization.py`: `auto_ticket_min_confidence` outside [0, 1] |
+| `sla_policies_read_required` | 403 | `sla_policies.py`: caller is neither owner nor security_manager |
+
+## Email analysis and remediation playbooks (S6)
+
+### Email ingestion -- no new event source type
+
+`EventSourceType` has no dedicated `email` value (adding one is an
+irreversible Postgres enum change, out of scope for this milestone),
+so an inbound email is ingested exactly like any other collector
+record, over `source_type: "custom_json"`, with `event_type:
+"email.received"` (added to the fixed vocabulary in
+`app/event_ingestion.py` -- a plain dict entry, not a schema change)
+and the email's own fields under `raw`:
+
+```json
+{
+  "timestamp": "...", "source_type": "custom_json", "event_type": "email.received",
+  "message": "Email received: '<subject>' from <sender> to <recipient>",
+  "raw": {
+    "sender": "\"Display Name\" <user@domain>", "reply_to": "...", "return_path": "...",
+    "recipient": "user@yourorg.com", "subject": "...", "body": "...",
+    "headers": {"spf": "pass|fail", "dkim": "pass|fail", "dmarc": "pass|fail"},
+    "urls": [{"href": "...", "anchor_text": "..."}],
+    "attachments": [{"name": "invoice.pdf.exe"}]
+  }
+}
+```
+
+`app/worker/parsers.py`'s `parse_custom_json` detects
+`event_type == "email.received"` and calls
+`app.email_analysis.analyze_email()` (score/verdict/severity/signals;
+see its own module docstring for the full signal list). The result
+sets the STORED event's severity (overriding the usual
+`severity_hint`/type-default resolution) and what reaches
+`security_events.raw_data` -- a flat, privacy-safe projection that
+never includes the email body (see `docs/DECISIONS.md` "S6 email
+analysis"). `org_domains` for the spoof/lookalike/mismatch signals is
+derived from the `recipient` address itself -- there is no
+organization-domain column.
+
+### New built-in detection rules
+
+| Rule | Severity | MITRE | Fires on |
+|---|---|---|---|
+| Phishing email detected | high | T1566 | `event_type=email.received` AND `raw.analysis_verdict=malicious` |
+| Suspicious email with risky attachment | medium | T1566.001 | `event_type=email.received` AND `raw.analysis_signals` contains `attachment_` |
+
+### Remediation playbooks (`app/playbooks.py`)
+
+A deterministic, data-driven registry -- never an AI call -- mapping a
+rule name or MITRE technique to an ordered list of response steps
+(`order`, `title`, `description`, `owner_role`, `risk`
+(`read_only`|`low`|`high`, the same three values as an approval's
+`risk_level`), `requires_approval`, `tool` (an existing
+`app.ai.tools` name, or `null` for a manual task -- never an invented
+tool)). Covers brute force/password spray (T1110), phishing (T1566),
+port scan, SQL injection/XSS, audit log cleared, new user created,
+service installed, and suspicious download.
+
+- `GET /api/v1/incidents/{id}` returns `recommended_response`: the
+  playbook resolved from the incident's linked alerts (oldest first),
+  or `[]` if none matched.
+- `POST /api/v1/tickets` with an `incident_id`: copies that incident's
+  `recommended_response` as `Task` rows on the new ticket
+  (`requires_approval` carried over), audited as
+  `ticket.tasks_from_playbook`. Standalone tickets are unaffected.
+- A high-risk step's "Request approval" goes through the EXISTING
+  `POST /api/v1/incidents/{id}/actions` flow (see "Approvals and
+  Response Actions API" above) -- there is no new execution path, and
+  nothing a playbook step names ever runs without that approval gate.

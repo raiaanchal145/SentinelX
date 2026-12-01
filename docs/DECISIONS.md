@@ -1121,3 +1121,310 @@ The reports module (`app/reports.py`, `app/routers/reports.py`) generated identi
 - **Privileged actions (audit report)**: `member.access_update`, `member.role_change`, `organization.access_update`, `organization.modules_update` (access changes), `approval.decided` (approval decisions), `device.revoked` (device revokes), `report.export` (report exports) -- the concrete audit-log `action` strings already written elsewhere in the app, not a new taxonomy.
 - **Auditor's visible report types**: `incident` and `audit` only (the playbook's own suggestion) -- `management` (AI spend, approvals) and `sla` (ticket/assignee workload) are operational, not compliance, concerns. Enforced server-side in `generate_report` (`403 report_type_not_allowed_for_role`); `GET /reports/summary` is NOT restricted by type for the auditor, since a live, unsaved view carries no record an auditor could misuse, and restricting it would block nothing a saved report wouldn't already block.
 - **Window validation status code**: the task specifies 400 for `from > to` and for windows over 366 days. This repo's general time-range helper (`timeutils.require_ordered_range`) uses 422 for the same mistake elsewhere; reports uses its own 400 `invalid_time_range` check instead of that helper, matching the explicit instruction rather than the general convention.
+
+## S3 Audit logs: access model, redaction, and the DECIDE step
+
+The audit-log API (`app/routers/audit_logs.py`) was missing entirely --
+`AuditLog` had writers everywhere but no reader. The choices below were
+ambiguous and needed a documented pick.
+
+- **DECIDE step finding**: `backend/app/routers/organization.py` has no
+  "Activity" query. The real P03 implementation lives in
+  `admin_organizations.py` -- an inline `recent_activity` block and a
+  dedicated `GET /{organization_id}/activity` endpoint, both
+  `super_admin`-only, offset-paginated, unfiltered, and with no
+  redaction or actor-name resolution. Its row-shape convention
+  (`id`/`action`/`actor_type`/`actor_id`/`target_type`/`target_id`/
+  `created_at`/`details`) was reused as the base for this router's
+  rows; the endpoint itself was not reusable (wrong scope, wrong
+  pagination, no redaction) so a new one was written.
+- **`security_manager` gets `audit_logs: read`, not `write`**: the task
+  asked for manager visibility into the org's audit trail without
+  export. `auditor` keeps `write`, which here means "may call
+  `/export`" -- there is no write/edit path to `audit_logs` anywhere in
+  this API; the table is append-only and every write goes through
+  `app/audit.py`.
+- **Redaction is key-name-based, not a fixed field list**: any `details`
+  key whose name contains (case-insensitively) `password`, `token`,
+  `secret`, `key`, `code`, `hash`, or `authorization` is redacted,
+  recursively through nested objects/arrays, rather than enumerating
+  every field name a future writer might log. A false positive
+  (redacting a harmless field that happens to contain "key") is the
+  safe failure mode for a security-sensitive log; a false negative
+  (a new credential field nobody thought to add to an enum) is not.
+- **Export cap is a hard 413, not a silent truncation**: a CSV with
+  fewer rows than its filters implied would look correct and be wrong.
+  10,000 matches the cap the reports module already uses for
+  `privileged_actions`-style lists in this codebase.
+- **`platform_soc_analyst` scoping reuses `soc_visible_organization_ids()`
+  unchanged** (the same helper `reports.py` uses for SOC/report
+  scoping) rather than a parallel audit-specific helper -- an
+  organization's own accounts are scoped directly to
+  `scope.organization_id` instead (bypassing that helper entirely),
+  since audit-log visibility for an org's own `security_manager`/
+  `auditor`/owner must not depend on `soc_mode` the way SOC data
+  visibility does: a managed organization's own compliance staff can
+  still see their own audit trail even though they have no SOC
+  visibility.
+- **CSV injection hardening was left out of the export**, unlike
+  `reports.py`'s CSV export: every column here is either a
+  system-controlled value (`action`, `actor_type`, UUIDs, timestamps)
+  or JSON-serialized `details` whose values are already
+  individually quoted by the `csv` module's own RFC 4180 escaping; the
+  task's own spec for this endpoint did not ask for it, unlike S2's
+  explicit instruction for reports.
+
+## S4 Overviews: omit-don't-403, and the auditor-incidents gap
+
+- **A section's missing module means it is omitted from the response,
+  never a 403, for both `/stats/manager-overview` and
+  `/stats/auditor-overview`.** Every other module-gated endpoint in
+  this app uses `require_module(key)` and 403s the whole request when
+  the caller lacks that one module. An overview page is structurally
+  different: it shows several independent things at once (a manager
+  might have `approvals` but not `it_tickets`; an auditor might have
+  `audit_logs` but not `incidents`), and 403ing the entire page because
+  one section's module is missing would hide the sections the caller
+  *can* see. So neither endpoint calls `require_module()` at all --
+  both depend on plain `org_scope`, compute the caller's full effective
+  modules once, and gate each section independently with a plain `if
+  "<module>" in modules`. Documented in `docs/API_CONTRACT.md`
+  "Overview stats" and tested in `test_stats_overview.py` with
+  `UserRole.it_developer` (has only `assets`/`it_tickets`/
+  `device_agents` by default) proving `approvals`/`incidents`/
+  `ai_usage` (manager) and `audit_activity`/`privileged_actions_7d`/
+  `incidents_by_status` (auditor) are absent from the body, not a 403.
+
+- **`ai_usage` additionally requires the organization to have AI
+  turned on, not just the `ai_agents` module.** A role can have the
+  `ai_agents` module (e.g. `soc_analyst`, by default) while the
+  organization itself has never enabled AI
+  (`OrganizationSettings.ai_enabled = False`, the fail-closed default).
+  Showing "$0.00 spent, no cap" in that case would read as "AI is on
+  and costs nothing" rather than "AI is off here" -- so the section is
+  omitted entirely when AI is disabled for the organization, exactly
+  like S2's `management` report already does for the same reason.
+
+- **The auditor-incidents finding (S4 Step 1) was not what the prompt's
+  CONTEXT assumed.** The prompt says "the backend must already refuse
+  every write for the auditor," implying the auditor already has some
+  level of `incidents` module access and only the write path needed
+  confirming. In fact `UserRole.auditor`'s `ROLE_DEFAULT_MODULES` entry
+  (`app/access.py`) had **no** `incidents` key at all before this
+  milestone -- so `AuditorIncidents.tsx` would have 403'd on its very
+  first API call (`module_not_available`), never mind a write. The fix
+  was to add `ModuleKey.incidents.value: ACCESS_READ` to that role's
+  map. This is safe independent of the write question: `_require_incident_write()`
+  in `app/routers/incidents.py` is a hard, role-based fallthrough that
+  already rejects every write for any role other than `super_admin`,
+  `platform_soc_analyst`, or an in-house `soc_analyst` -- it has no
+  branch for `auditor` at all, so there is no way granting *read*
+  module access could open a write path. Unlike `security_manager`
+  (which gets one narrow exception: it may submit an `ESCALATED`
+  transition request, validated separately), the auditor gets zero
+  carve-outs -- `allowed_next_states` is always `[]` for this role, and
+  `test_incidents.py`'s new
+  `test_auditor_reads_but_every_write_is_forbidden` asserts PATCH,
+  `/transition`, and `/comments` are all `403 incident_write_not_allowed`.
+
+- **The "needs attention" lists link to the real pages, not to
+  non-existent per-item routes.** Approvals and audit-log entries have
+  no detail route in this app (`ManagerApprovals.tsx` has no deep-link
+  pattern either), so the manager/auditor overview pages' approval and
+  audit-activity lists link to the list pages
+  (`/manager/approvals`, `/auditor/audit-logs`) rather than inventing
+  one. Incidents do have a detail route
+  (`/manager/incidents/:id`, `/auditor/incidents/:id` -- the latter
+  added in this same milestone), but the overview endpoints only
+  return aggregate counts by severity/status, not individual incident
+  rows, so those sections link to the incident list filtered view
+  instead of a specific incident. The ticket workload section links to
+  `/it/tickets` -- there is no manager-specific tickets route, but
+  `security_manager` already has `it_tickets` module access by default
+  and `ModuleGuard` checks the module, not the role, so that route is
+  reachable for this role today.
+
+- **The dead mock store was NOT deleted this milestone.** Step 4 asks
+  to grep `src` for `useMockStore`/`DemoDataChip` and delete the store
+  only if just `src/mocks`, `src/lib/data.ts`, `main.tsx`, and the
+  `DemoDataChip` component itself remain. `useMockStore` and
+  `DemoDataChip` themselves are indeed otherwise unreferenced now, but
+  `src/features/soc/components/TriageQueueTable.tsx` -- a component
+  that is itself no longer rendered anywhere -- still has a type-only
+  import of `TriageRow` from `src/lib/data.ts`, which falls outside the
+  stated exception list. Separately, this session's `npx tsc -b`
+  passed cleanly, but `npm run lint` (oxlint) and `npx vite build`
+  both fail in this environment with a pre-existing, unrelated npm
+  native-binding error (`Cannot find native binding`, the documented
+  npm optional-dependencies bug) -- so even if the grep condition were
+  met, the deletion's own stated gate ("only after tsc -b, lint and
+  build all pass") could not be verified here. Left for a follow-up:
+  either delete `TriageQueueTable.tsx` too (if it is confirmed dead) or
+  move `TriageRow` out of `lib/data.ts`, and re-run lint/build on a
+  machine where the npm native bindings resolve correctly before
+  deleting the mock store.
+
+## S5 (P24) configuration UIs plus custom-rule backend
+
+- **Custom detection rule write access is owner-only, deliberately
+  narrower than the existing enable/disable toggle.** The toggle
+  (`PATCH /rules/{id}/enabled`) already let `security_manager` flip
+  any rule -- built-in or custom -- on/off per organization; this
+  milestone's own prompt scopes *minting, editing, and deleting* a
+  custom rule to the owner alone. Two separate FastAPI dependencies
+  make this explicit rather than overloading one: `require_detection_write`
+  (unchanged, owner-or-security_manager, the toggle's gate) and the new
+  `require_custom_rule_write` (owner only). The frontend's shared
+  `DetectionRulesPage` mirrors this: both roles see the table and can
+  use the toggle, but the create/edit/delete controls only render for
+  `organization_admin`.
+
+- **Sequence rules stay built-in-only.** `ThresholdDefinition` and
+  `PatternDefinition` are the only two shapes a custom rule's
+  `condition` can validate against; `rule_type: "sequence"` is
+  rejected at the Pydantic level (`Literal["threshold", "pattern"]`).
+  Ordering logic over an arbitrary, org-supplied list of steps is a
+  meaningfully bigger attack surface than the other two rule types,
+  and the prompt's own CONTEXT scopes custom rules to threshold and
+  pattern.
+
+- **REGEX SAFETY is three independent static guards, no new
+  dependency.** Once an organization can submit its own regex (not
+  just a developer-authored built-in), a catastrophic pattern like
+  `(a+)+` or `(.*)*` becomes attacker/self-inflicted ReDoS on every
+  event batch the worker evaluates. Guard 1: a regex pattern is capped
+  at 200 characters. Guard 2: `has_nested_quantifier()` rejects the
+  textbook nested-quantifier shapes outright at validation time (a
+  heuristic regex over the pattern's own text, not exhaustive -- a
+  nested quantifier can also hide behind alternation or a
+  backreference -- but it catches every shape this engine's own tests,
+  and the two examples the prompt names, actually use). Guard 3:
+  `condition_matches()` now caps the actual event VALUE a regex ever
+  runs against to 2000 characters, for every rule including built-ins
+  -- the pattern itself can be trusted once validated, but the value
+  it runs against is always attacker-controlled event data (e.g. a
+  process command line), so the guard belongs at match time, not just
+  at creation time. No timeout-based guard was added (that would need
+  a new dependency such as the `regex` module's timeout support, which
+  this project's own conventions require asking about first); the
+  static guards are sufficient for the shapes this milestone's own
+  "prove it's rejected" requirement names.
+
+- **No rule cache exists to invalidate -- the prompt's own premise
+  didn't match the code, and the code wins.** The prompt asks to "find
+  how `app/detection/state.py` or the engine caches rules and add
+  invalidation (a version counter or a short TTL)". `state.py` turned
+  out to hold the sliding-window EVENT state (Redis sorted sets, keyed
+  per org/rule/group) -- not a rule-list cache. `engine.py`'s
+  `_enabled_rules()` already queries `detection_rules` fresh from
+  Postgres on every batch (its own docstring: evaluation runs inline
+  at the end of `process_events`, no second queue hop). So a new or
+  edited custom rule is already visible on the very next batch with no
+  caching layer to invalidate and no worker restart needed --
+  confirmed directly in
+  `test_new_custom_rule_is_immediately_visible_to_the_engine` rather
+  than adding a cache (and its invalidation path) that would be pure
+  overhead with no bug to fix.
+
+- **SLA policies: read-only, per the prompt's own DECIDE branch.**
+  `sla_policies` already exists as its own table (seeded with 4
+  default priority rows on organization creation,
+  `app/tickets.py::seed_default_sla_policies`) and is already read by
+  the ticket SLA stamping, but no endpoint exposed it at all before
+  this milestone. Per S5's own prompt: "if no [endpoint], show a
+  read-only table... do not widen scope" -- so this adds
+  `GET /api/v1/sla-policies` only, no `PATCH`. If a future milestone
+  wants editable SLA policies, that's a new, separately-scoped
+  decision, not an extension of this one.
+
+- **A new, narrow `GET /api/v1/assignment-rules/teams` instead of
+  widening the owner-only teams endpoint.** The Assignment rules page
+  (owner + security_manager, matching the rules themselves) needs a
+  team picker, but `GET /organization/teams` is owner-only
+  (`require_org_owner`) and security_manager doesn't otherwise manage
+  teams. Rather than widen that endpoint's gate -- which would hand
+  security_manager visibility into team membership/description beyond
+  what this feature needs -- the new endpoint returns id/name only,
+  under the exact same gate as the assignment rules themselves.
+
+- **Two pre-existing bugs fixed in passing, both directly adjacent to
+  code this milestone had to touch anyway:**
+  - `PATCH /organization/ai-settings`'s own doc comment already
+    claimed an explicit `null` clears a cost cap back to the platform
+    default, but the code used `is not None`, which can never tell an
+    omitted field from an explicitly-sent `null` -- so a client could
+    never actually clear a cap. Fixed using `payload.model_fields_set`
+    (the pattern already established in `assets.py`/`event_sources.py`),
+    alongside the two new nullable columns that need the same
+    clear-to-off behavior.
+  - The frontend's shared `request()` helper (`src/lib/api.ts`)
+    unconditionally called `response.json()`, which throws on a `204
+    No Content` body (e.g. the new `DELETE /detection/rules/{id}`) --
+    a successful delete would have surfaced as a false "failed" error.
+    `request()` now returns `undefined` for any `204` before trying to
+    parse a body.
+
+## S6 (Part A) email analysis: privacy, org domains, and rule matching
+
+- **The email BODY is never stored (A2).** `app/email_analysis.py`
+  reads `body` only in memory, to check for urgency language -- it
+  never appears in the function's return value. `app/worker/parsers.py`'s
+  `_parse_email_received` builds a separate, privacy-safe
+  `raw_override` dict that becomes `security_events.raw_data` for an
+  `email.received` event: `sender_domain`, `recipient_domains`,
+  `subject` (truncated to 200 chars -- already true of every stored
+  subject regardless of verdict), `url_hosts`, `attachment_names`,
+  the three header verdicts (`header_spf`/`dkim`/`dmarc`), and the
+  analysis result itself (`analysis_score`/`verdict`/`severity`/
+  `signals` joined as `analysis_signals`). The sender/recipient/
+  subject/body/headers/urls/attachments the collector sent are never
+  passed through verbatim -- only this specific, flat projection is.
+  The `message` field (required by the ingestion schema, stored in
+  `normalized_data`, not `raw_data`) is likewise built by the
+  collector from subject/sender/recipient only, never the body.
+
+- **`org_domains` has no column to read it from, and this prompt
+  forbids a migration -- so it's derived from the recipient
+  address(es) already in the record, not stored anywhere.**
+  `Organization` has no `domain`/`domains` column. Rather than add one
+  (a migration, out of scope here), `_parse_email_received` calls
+  `email_analysis.extract_domains()` on the record's own `recipient`
+  field: every email already carries the address it was sent *to*,
+  and that address's domain(s) stand in for "the org's domain(s)" for
+  every domain-mismatch/lookalike/display-name-spoof signal. This
+  keeps `analyze_email()` itself pure (no DB) and keeps ingestion
+  free of an extra query. A future milestone that wants a real,
+  admin-curated domain list is a schema change, not this one.
+
+- **Built-in rule matching for the two new email rules uses
+  `raw.analysis_verdict`/`raw.analysis_signals`, not a numeric score
+  comparison, because `PatternCondition.op` has no `>=`.** The
+  "Phishing email detected" rule's own description says "score >= 70",
+  but `app/detection/definitions.py`'s `PatternCondition` only
+  supports `eq`/`contains`/`starts_with`/`ends_with`/`regex` against a
+  string value -- there's no numeric comparator to add without
+  touching that shared validator (used by every custom rule too, out
+  of scope for this prompt). `analyze_email()` already defines
+  `verdict == "malicious"` as exactly "score >= 70, or one
+  self-sufficient strong indicator" (a disguised executable
+  attachment, a look-alike/punycode domain, a URL userinfo trick --
+  see `_STRONG_MALICIOUS_CODES`), so matching on the verdict string is
+  equivalent to the described threshold and needs no engine change.
+  "Suspicious email with risky attachment" similarly matches
+  `raw.analysis_signals` `contains` `"attachment_"` -- every
+  attachment-related signal code shares that prefix, so one `contains`
+  condition catches any of them (executable, script/macro, double
+  extension, password-protected archive hint) regardless of the
+  overall verdict. Both fields are written one level deep under `raw.`
+  deliberately: `event_field()` only resolves `raw.<key>` as a single
+  `.get()`, not a dotted path, so a nested `raw.analysis.verdict` would
+  silently never match -- this is why `raw_override` is flat.
+
+- **Severity for an `email.received` event comes from the analysis
+  verdict, not the generic `severity_hint`/type-default path.**
+  `app/worker/parsers.py`'s `Parsed` dataclass gained two new optional
+  fields, `severity` and `raw_override`, both defaulting to `None` so
+  every other parser is unaffected. `app/worker/event_jobs.py` uses
+  `parsed.severity` when a parser sets it (only the email branch does)
+  and otherwise falls back to `resolve_severity()` exactly as before;
+  same shape for `raw_override` vs. the record's own `raw`/itself.

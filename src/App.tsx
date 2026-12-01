@@ -36,6 +36,10 @@ import OwnerSettings from "./features/owner/pages/OwnerSettings"
 import OwnerIncidents from "./features/owner/pages/OwnerIncidents"
 import OwnerIncidentDetail from "./features/owner/pages/OwnerIncidentDetail"
 import OwnerSecurityActivity from "./features/owner/pages/OwnerSecurityActivity"
+import OwnerAutomation from "./features/owner/pages/OwnerAutomation"
+import OwnerDetectionRules from "./features/owner/pages/OwnerDetectionRules"
+import OwnerAssignmentRules from "./features/owner/pages/OwnerAssignmentRules"
+import OwnerSlaPolicies from "./features/owner/pages/OwnerSlaPolicies"
 
 import UserLayout from "./layouts/UserLayout"
 import NotificationsPage from "./features/notifications/pages/NotificationsPage"
@@ -68,6 +72,9 @@ import ManagerReports from "./features/manager/pages/ManagerReports"
 import ManagerAssets from "./features/manager/pages/ManagerAssets"
 import ManagerEventSources from "./features/manager/pages/ManagerEventSources"
 import ManagerAudit from "./features/manager/pages/ManagerAudit"
+import ManagerDetectionRules from "./features/manager/pages/ManagerDetectionRules"
+import ManagerAssignmentRules from "./features/manager/pages/ManagerAssignmentRules"
+import ManagerSlaPolicies from "./features/manager/pages/ManagerSlaPolicies"
 
 import AuditorOverview from "./features/auditor/pages/AuditorOverview"
 import AuditorAuditLogs from "./features/auditor/pages/AuditorAuditLogs"
@@ -398,6 +405,43 @@ function App() {
         }
       />
 
+      {/* S5 (P24): automation/AI settings, detection rules, assignment
+          rules, and the read-only SLA policies table -- all owner-only
+          routes; DetectionRulesPage/AssignmentRulesPage are shared with
+          the security_manager's own routes below. */}
+      <Route
+        path="/organization/automation"
+        element={
+          <ProtectedRoute allowedRoles={["organization_admin"]}>
+            <OwnerAutomation />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/organization/detection-rules"
+        element={
+          <ProtectedRoute allowedRoles={["organization_admin"]}>
+            <OwnerDetectionRules />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/organization/assignment-rules"
+        element={
+          <ProtectedRoute allowedRoles={["organization_admin"]}>
+            <OwnerAssignmentRules />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/organization/sla-policies"
+        element={
+          <ProtectedRoute allowedRoles={["organization_admin"]}>
+            <OwnerSlaPolicies />
+          </ProtectedRoute>
+        }
+      />
+
       {/* SUPER ADMIN DASHBOARD (admin side -- unchanged) */}
 
       <Route
@@ -565,6 +609,11 @@ function App() {
             same shared page as the owner's (soc_mode decides the note). */}
         <Route path="/manager/security-activity" element={<SecurityActivity />} />
         <Route path="/manager/audit" element={<ModuleGuard module="audit_logs"><ManagerAudit /></ModuleGuard>} />
+        {/* S5 (P24): no ModuleGuard -- same pattern as event-sources
+            above, these are role-gated by the backend, not module-gated. */}
+        <Route path="/manager/detection-rules" element={<ManagerDetectionRules />} />
+        <Route path="/manager/assignment-rules" element={<ManagerAssignmentRules />} />
+        <Route path="/manager/sla-policies" element={<ManagerSlaPolicies />} />
       </Route>
 
       {/* AUDITOR -- top navigation shell */}
@@ -579,6 +628,7 @@ function App() {
         <Route path="/auditor" element={<AuditorOverview />} />
         <Route path="/auditor/audit-logs" element={<ModuleGuard module="audit_logs"><AuditorAuditLogs /></ModuleGuard>} />
         <Route path="/auditor/incidents" element={<ModuleGuard module="incidents"><AuditorIncidents /></ModuleGuard>} />
+        <Route path="/auditor/incidents/:id" element={<ModuleGuard module="incidents"><IncidentDetail /></ModuleGuard>} />
         <Route path="/auditor/assets" element={<ModuleGuard module="assets"><AuditorAssets /></ModuleGuard>} />
         <Route path="/auditor/reports" element={<ModuleGuard module="reports"><AuditorReports /></ModuleGuard>} />
       </Route>

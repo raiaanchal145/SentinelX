@@ -82,6 +82,13 @@ EVENT_TYPE_VOCABULARY: dict[str, str] = {
     "custom": "Custom JSON feed record.",
     "test_event": "Synthetic test-data event.",
     "other": "Anything recognizable as an event but not classifiable.",
+    # email (S6): ingested over source_type custom_json -- EventSourceType
+    # has no dedicated "email" value and Postgres enum values can't be
+    # removed, so this reuses the existing custom_json source type
+    # (docs/DECISIONS.md "S6 email ingestion"). The analysis that sets
+    # this event's severity happens in app/email_analysis.py, called
+    # from app/worker/parsers.py's parse_custom_json.
+    "email.received": "An email was received and analyzed for phishing/malicious indicators.",
 }
 
 # The vocabulary flattened -- validation order-stable dict keys in 3.7+.
