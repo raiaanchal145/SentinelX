@@ -1173,3 +1173,93 @@ ambiguous and needed a documented pick.
   individually quoted by the `csv` module's own RFC 4180 escaping; the
   task's own spec for this endpoint did not ask for it, unlike S2's
   explicit instruction for reports.
+
+## S4 Overviews: omit-don't-403, and the auditor-incidents gap
+
+- **A section's missing module means it is omitted from the response,
+  never a 403, for both `/stats/manager-overview` and
+  `/stats/auditor-overview`.** Every other module-gated endpoint in
+  this app uses `require_module(key)` and 403s the whole request when
+  the caller lacks that one module. An overview page is structurally
+  different: it shows several independent things at once (a manager
+  might have `approvals` but not `it_tickets`; an auditor might have
+  `audit_logs` but not `incidents`), and 403ing the entire page because
+  one section's module is missing would hide the sections the caller
+  *can* see. So neither endpoint calls `require_module()` at all --
+  both depend on plain `org_scope`, compute the caller's full effective
+  modules once, and gate each section independently with a plain `if
+  "<module>" in modules`. Documented in `docs/API_CONTRACT.md`
+  "Overview stats" and tested in `test_stats_overview.py` with
+  `UserRole.it_developer` (has only `assets`/`it_tickets`/
+  `device_agents` by default) proving `approvals`/`incidents`/
+  `ai_usage` (manager) and `audit_activity`/`privileged_actions_7d`/
+  `incidents_by_status` (auditor) are absent from the body, not a 403.
+
+- **`ai_usage` additionally requires the organization to have AI
+  turned on, not just the `ai_agents` module.** A role can have the
+  `ai_agents` module (e.g. `soc_analyst`, by default) while the
+  organization itself has never enabled AI
+  (`OrganizationSettings.ai_enabled = False`, the fail-closed default).
+  Showing "$0.00 spent, no cap" in that case would read as "AI is on
+  and costs nothing" rather than "AI is off here" -- so the section is
+  omitted entirely when AI is disabled for the organization, exactly
+  like S2's `management` report already does for the same reason.
+
+- **The auditor-incidents finding (S4 Step 1) was not what the prompt's
+  CONTEXT assumed.** The prompt says "the backend must already refuse
+  every write for the auditor," implying the auditor already has some
+  level of `incidents` module access and only the write path needed
+  confirming. In fact `UserRole.auditor`'s `ROLE_DEFAULT_MODULES` entry
+  (`app/access.py`) had **no** `incidents` key at all before this
+  milestone -- so `AuditorIncidents.tsx` would have 403'd on its very
+  first API call (`module_not_available`), never mind a write. The fix
+  was to add `ModuleKey.incidents.value: ACCESS_READ` to that role's
+  map. This is safe independent of the write question: `_require_incident_write()`
+  in `app/routers/incidents.py` is a hard, role-based fallthrough that
+  already rejects every write for any role other than `super_admin`,
+  `platform_soc_analyst`, or an in-house `soc_analyst` -- it has no
+  branch for `auditor` at all, so there is no way granting *read*
+  module access could open a write path. Unlike `security_manager`
+  (which gets one narrow exception: it may submit an `ESCALATED`
+  transition request, validated separately), the auditor gets zero
+  carve-outs -- `allowed_next_states` is always `[]` for this role, and
+  `test_incidents.py`'s new
+  `test_auditor_reads_but_every_write_is_forbidden` asserts PATCH,
+  `/transition`, and `/comments` are all `403 incident_write_not_allowed`.
+
+- **The "needs attention" lists link to the real pages, not to
+  non-existent per-item routes.** Approvals and audit-log entries have
+  no detail route in this app (`ManagerApprovals.tsx` has no deep-link
+  pattern either), so the manager/auditor overview pages' approval and
+  audit-activity lists link to the list pages
+  (`/manager/approvals`, `/auditor/audit-logs`) rather than inventing
+  one. Incidents do have a detail route
+  (`/manager/incidents/:id`, `/auditor/incidents/:id` -- the latter
+  added in this same milestone), but the overview endpoints only
+  return aggregate counts by severity/status, not individual incident
+  rows, so those sections link to the incident list filtered view
+  instead of a specific incident. The ticket workload section links to
+  `/it/tickets` -- there is no manager-specific tickets route, but
+  `security_manager` already has `it_tickets` module access by default
+  and `ModuleGuard` checks the module, not the role, so that route is
+  reachable for this role today.
+
+- **The dead mock store was NOT deleted this milestone.** Step 4 asks
+  to grep `src` for `useMockStore`/`DemoDataChip` and delete the store
+  only if just `src/mocks`, `src/lib/data.ts`, `main.tsx`, and the
+  `DemoDataChip` component itself remain. `useMockStore` and
+  `DemoDataChip` themselves are indeed otherwise unreferenced now, but
+  `src/features/soc/components/TriageQueueTable.tsx` -- a component
+  that is itself no longer rendered anywhere -- still has a type-only
+  import of `TriageRow` from `src/lib/data.ts`, which falls outside the
+  stated exception list. Separately, this session's `npx tsc -b`
+  passed cleanly, but `npm run lint` (oxlint) and `npx vite build`
+  both fail in this environment with a pre-existing, unrelated npm
+  native-binding error (`Cannot find native binding`, the documented
+  npm optional-dependencies bug) -- so even if the grep condition were
+  met, the deletion's own stated gate ("only after tsc -b, lint and
+  build all pass") could not be verified here. Left for a follow-up:
+  either delete `TriageQueueTable.tsx` too (if it is confirmed dead) or
+  move `TriageRow` out of `lib/data.ts`, and re-run lint/build on a
+  machine where the npm native bindings resolve correctly before
+  deleting the mock store.

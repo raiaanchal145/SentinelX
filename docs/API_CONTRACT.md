@@ -1275,6 +1275,73 @@ row count -- never the exported rows themselves).
 | `GET /api/v1/audit-logs` | `audit_logs` module (read) | Filtered, keyset-paginated. Returns `{entries: [...], next_cursor}`. |
 | `GET /api/v1/audit-logs/export` | `audit_logs` module (write) | Same filters as CSV; 10,000-row cap; audited `audit_log.export`. |
 
+## Overview stats: `/api/v1/stats/manager-overview` and `/api/v1/stats/auditor-overview` (S4)
+
+Both are the only `GET` endpoints in this API that are module-gated per
+*section* rather than per endpoint: neither requires a single module
+through `require_module()`. Instead, each depends only on `org_scope`,
+computes the caller's full effective modules once (reusing
+`app.access.get_effective_access`), and includes a section in the
+response if and only if the caller's effective modules cover it.
+
+**A missing module means the section is omitted from the JSON body,
+never a 403.** This is deliberate (see `docs/DECISIONS.md` "S4
+Overviews"): the whole point of an overview page is that a `security_manager`
+without `it_tickets`, or an `auditor` without `incidents`, still gets a
+200 with whatever they can see, not an all-or-nothing gate on a page
+that is supposed to show several independent things at once. Tested in
+`backend/tests/test_stats_overview.py` with `UserRole.it_developer`
+(only `assets`/`it_tickets`/`device_agents` by default) proving the
+other sections are absent, not erroring.
+
+**Access**: both endpoints require a single-organization account
+(an owner/`organization_admin`, or any `users` role) via `org_scope`.
+A platform account (`super_admin`/`platform_soc_analyst`, whose
+`organization_id` is always `None`) gets `400 organization_required`
+-- `get_effective_access()` must never be called for them (see its own
+docstring), so this check runs before it. No token is `401` as usual.
+
+**GET /manager-overview** sections:
+- `approvals` (module `approvals`): `pending_count` and the 5 oldest
+  pending approvals (`id`, `action_type`, `risk_level`,
+  `requested_by_type`, `created_at`), oldest first.
+- `incidents` (module `incidents`): `open_by_severity` (a map of
+  severity to count, excluding `CLOSED_INCIDENT_STATUSES` -- resolved,
+  closed, false_positive, duplicate) and `critical_or_high_open_count`
+  (the sum of the `critical` and `high` buckets).
+- `tickets` (module `it_tickets`): `at_risk_count` and `breached_count`
+  (both excluding `CLOSED_TICKET_STATUSES`, reusing the same worker-stamped
+  `sla_at_risk`/`sla_breached` booleans the SLA job sets -- never
+  recomputed live), and `workload` (open ticket count per assignee, top
+  5, descending).
+- `ai_usage` (module `ai_agents`, **and** only when the organization's
+  `OrganizationSettings.ai_enabled` is true): `spend_this_month_usd`
+  (sum of `AgentRun.cost_usd` since the first of the current month) and
+  `monthly_cap_usd`. Omitted when AI is enabled at the module level but
+  off for the organization -- the module check alone is not enough.
+
+**GET /auditor-overview** sections:
+- `audit_activity` (module `audit_logs`): `last_24h` and `last_7d`
+  counts, and the 5 most frequent `action` values in the last 7 days
+  with their counts.
+- `privileged_actions_7d` (module `audit_logs`, same section as
+  `audit_activity` -- always present/absent together): the audit rows
+  in the last 7 days whose `action` is one of `reports.PRIVILEGED_ACTIONS`
+  (access changes, approval decisions, device revokes, report exports),
+  newest first, capped at `PRIVILEGED_ACTIONS_OVERVIEW_LIMIT` (50) --
+  an overview card, not a substitute for the paginated `/audit-logs`.
+- `incidents_by_status` (module `incidents`): a map of every
+  `IncidentStatus` value present to its count, organization-wide (not
+  windowed -- unlike `audit_activity`, a compliance view of "where do
+  things stand" wants the whole lifecycle, not just the last 7 days).
+- `asset_count` (module `assets`): count of non-retired assets.
+
+| Method & Path | Scope | Notes |
+|---|---|---|
+| `GET /api/v1/stats/manager-overview` | `org_scope`; each section independently needs `approvals`/`incidents`/`it_tickets`/`ai_agents` | Never 403s for a missing module -- omits that section. `400 organization_required` for a platform account. |
+| `GET /api/v1/stats/auditor-overview` | `org_scope`; each section independently needs `audit_logs`/`incidents`/`assets` | Same omission rule. `400 organization_required` for a platform account. |
+
+
 ## Error code reference (structured-detail endpoints only)
 
 | Code | Status | Where |
@@ -1317,7 +1384,7 @@ row count -- never the exported rows themselves).
 | `assignee_not_found` | 404 | `admin_oversight.py`: platform SOC analyst account not found or inactive |
 | `alert_not_found` / `incident_not_found` | 404 | `admin_oversight.py`: target alert or incident not found |
 | `report_scope_not_found` | 404 | `reports.py`: `organization_id` not visible to the caller |
-| `organization_required` | 400 | `reports.py`: `/generate` needs exactly one resolved organization |
+| `organization_required` | 400 | `reports.py`: `/generate` needs exactly one resolved organization; `stats.py`: `/manager-overview`/`/auditor-overview` need a single-organization account, not a platform-wide one |
 | `invalid_report_type` | 400 | `reports.py`: `report_type` not one of incident/management/sla/audit |
 | `invalid_time_range` | 400 | `reports.py`: `date_from > date_to`, or a window over 366 days, or an unparseable date |
 | `report_type_not_allowed_for_role` | 403 | `reports.py`: `auditor` requested `management` or `sla` |
