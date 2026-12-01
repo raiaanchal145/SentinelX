@@ -1428,3 +1428,127 @@ ambiguous and needed a documented pick.
   `parsed.severity` when a parser sets it (only the email branch does)
   and otherwise falls back to `resolve_severity()` exactly as before;
   same shape for `raw_override` vs. the record's own `raw`/itself.
+
+
+## S7 Detection quality: report the real gap, don't hide it in the mix
+
+- **A realistic, representative mix across all 7 `attacks/` categories
+  was built, and the eval is allowed to fall short of the >= 0.80
+  threshold -- on purpose, confirmed with the project owner rather
+  than decided unilaterally.** `app/detection/builtin_rules.py` has
+  exactly 10 built-in rules; of the 7 `attacks/` generator categories,
+  only `brute_force` and `phishing_email` map to one. `password_spray`,
+  `port_scan`, `sql_injection`, and `xss` have **no matching detection
+  rule today** -- any representative scenario mix containing them will
+  under-recall. The alternative (skew the manifest toward only the
+  covered categories, or write new rules just to make the number look
+  good) would misrepresent what the product actually detects, which
+  matters more on an academic SOC project being evaluated than a green
+  checkmark. `backend/scripts/build_detection_eval_manifest.py` marks
+  each of the 4 as `known_gap: true` in `tests/data/manifest.json`;
+  `detection_eval.py`'s `compute_report()` buckets them into
+  `per_known_gap` (always reported, listed by name in both the
+  markdown report and the admin dashboard card) and excludes them from
+  `per_rule` (which would otherwise misleadingly show a 0% "floor" for
+  a rule that doesn't exist). The pytest wrapper
+  (`backend/tests/test_detection_pipeline_accuracy.py`) marks the
+  overall-threshold assertion `xfail(strict=False, reason=...)` for
+  the same reason: a real, documented, expected-to-miss result, not a
+  build failure to chase away by gaming the inputs. `strict=False`
+  means the day a rule covers one of these four, that test starts
+  passing again with no edit required here.
+
+- **Manifest reproducibility required converting every event's
+  timestamp to "seconds ago" at generation time, and fixing a
+  `set()`-ordering bug in `attacks/password_spray.py`.** STEP 1 says
+  "same seed, same files." `attacks/generators.py`'s
+  `random_recent_timestamp()` is seeded-deterministic for its *offset*
+  but anchors to `datetime.now()`, so two runs minutes apart would
+  otherwise write different absolute timestamps for identical
+  scenarios. `build_detection_eval_manifest.py`'s `_relative_events()`
+  strips each event's absolute `timestamp` and replaces it with a
+  rounded `_seconds_ago`, discarding the absolute value entirely;
+  `detection_eval.py`'s `_rehydrate()` reverses this onto *that run's*
+  "now" right before sending events through the real pipeline. Testing
+  this empirically (running the builder twice, a few seconds apart,
+  and diffing the output) caught a second bug the design alone would
+  have missed: `attacks/password_spray.py` built its username list via
+  `list(a_set)`, and Python's set iteration order is randomized per
+  process (`PYTHONHASHSEED`) regardless of `random.seed()`. Fixed to
+  `sorted(users)`; re-verified byte-identical across runs after the
+  fix.
+
+- **Five of the ten built-in rules had no `attacks/` generator at
+  all** (`new-local-user`, `service-installed`, `audit-log-cleared`,
+  `suspicious-process-path`, `admin-login-new-ip`) **-- new generators
+  were written to match each rule's exact condition**, read directly
+  from `builtin_rules.py` rather than guessed, so the manifest
+  genuinely exercises all 6 rule-backed categories (the 2 pre-existing
+  plus these 5), not just the 2 the old 13-sample set happened to
+  cover. Four of the five are malicious-only generators
+  (`generate_new_user`, `generate_service_installed`,
+  `generate_audit_log_cleared`): their rules have no `exclude` clause,
+  so there is no benign variant that would meaningfully exercise the
+  same code path (a benign "new user created" event looks identical
+  to a malicious one at the normalized-event level the rule sees --
+  the rule itself does not attempt that distinction, so neither does
+  the generator pretending to be its input).
+
+- **The "hard benign" cases named in STEP 1 are honest about what they
+  can and can't prove**, because two of the four assume detection
+  capabilities the product doesn't have yet:
+  - *"a vulnerability-scanner IP on the allow-list"*
+    (`generate_scanner_allowlisted` in `attacks/hard_benign.py`) does
+    NOT exercise any real allow-list logic -- none exists in
+    `app/detection/`. It is a TN for the same structural reason the
+    `port_scan` malicious scenarios are FN: there is no port-scan rule
+    at all, allow-listed or not. The scenario documents this in its
+    own docstring rather than implying a feature that isn't there.
+  - *"a legitimate admin login at night"*
+    (`generate_admin_login_new_ip_benign`) has no time-of-day signal
+    to exploit, because `admin-login-new-ip`'s condition is a plain
+    `app_login -> sudo_command` sequence with no hour-of-day field.
+    "At night" is narrative flavor on top of an ordinary benign
+    lone-login (no privileged follow-up); the generator's docstring
+    says so plainly.
+  - The other two -- *"a user with 3 honest failed logins"* and *"a
+    newsletter with many links"* -- map onto real logic as described:
+    3 failures is well under `repeated-failed-logins`'s 20-in-10-min
+    threshold, and `app.email_analysis.analyze_email()` only reads
+    structured `urls[]`/`headers{}` fields, so a same-org-domain
+    newsletter genuinely scores clean (0 signals), not just "benign by
+    construction."
+
+- **`GET /api/v1/detection/rules/quality`'s `analyst_confirmed_precision`
+  does not currently subtract a later `FALSE_POSITIVE` incident
+  closure from `converted`.** STEP 4 asks for both
+  `analyst_confirmed_precision = converted / (converted + dismissed)`
+  *and* `incidents_false_positive` (incidents later marked
+  `FALSE_POSITIVE`) as separate fields, and that is exactly what's
+  built: an alert converted into an incident that is later closed
+  `FALSE_POSITIVE` still counts as `converted` in the precision
+  formula, while also being counted in `incidents_false_positive`.
+  Folding the latter into the former (treating a closed-FP incident as
+  retroactively "not really converted") would need a decision about
+  which status transitions count and risks double-penalizing a rule
+  for an analyst's own later call -- out of scope for this prompt.
+  Both numbers are returned side by side precisely so a reader isn't
+  misled by the headline precision alone; `backend/tests/
+  test_detection_rule_quality.py`'s FP test documents this explicitly
+  rather than silently asserting the "wrong" number.
+
+- **The "Detection quality" dashboard card lives on the PLATFORM admin
+  dashboard, not an organization-scoped page, because the synthetic
+  eval it summarizes is platform-wide, not per-tenant.**
+  `backend/scripts/detection_eval.py` runs against synthetic attack
+  scenarios in dedicated per-scenario test organizations, not any real
+  tenant's data -- there is no organization for this number to belong
+  to. It is read from a plain JSON file
+  (`backend/data/detection_quality_latest.json`, written by the script
+  itself) rather than a new table, matching STEP 5's "no new table"
+  instruction; a fresh checkout that has never run the script shows an
+  explicit "not run yet" state rather than misleading zeros. The
+  SEPARATE, organization-scoped `GET /rules/quality` (STEP 4) feeds the
+  "Rule quality" column on the Detection rules page instead -- real
+  production outcomes, one tenant at a time, deliberately a different
+  number from the dashboard card's synthetic one.

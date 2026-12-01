@@ -586,7 +586,9 @@ the window:
   attack scenarios through the real detection pipeline), see
   `backend/scripts/detection_eval.py` and the generated
   `docs/reports/detection-quality.md` -- a different, complementary
-  measurement from this endpoint's real production data.
+  measurement from this endpoint's real production data. How to
+  re-run it, read the numbers, and its honest limitations:
+  `docs/reports/detection-eval-howto.md`.
 
 ### Detection error code reference
 
