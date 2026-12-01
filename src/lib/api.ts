@@ -2080,6 +2080,10 @@ export function apiGetAssignmentRules() {
   return request<{ assignment_rules: AssignmentRuleRow[] }>("/assignment-rules")
 }
 
+export function apiGetAssignmentRuleTeams() {
+  return request<{ teams: { id: string; name: string }[] }>("/assignment-rules/teams")
+}
+
 export type AssignmentRulePayload = {
   name: string
   match_conditions: { field: string; op: string; value: unknown }[]
