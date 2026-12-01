@@ -1525,7 +1525,7 @@ absence of a PATCH route.
 |---|---|---|
 | `custom_rule_write_required` | 403 | `detection.py`: non-owner attempted POST/PATCH/DELETE on `/rules` |
 | `custom_rule_limit_reached` | 400 | `detection.py`: organization already has 50 custom rules |
-| `invalid_confidence` | 400 | `organization.py`: `auto_ticket_min_confidence` outside [0, 1] |
+| `invalid_confidence` | 400 | `organization.py`: `auto_ticket_min_confidence` or `auto_incident_min_confidence` outside [0, 1] |
 | `sla_policies_read_required` | 403 | `sla_policies.py`: caller is neither owner nor security_manager |
 
 ## Email analysis and remediation playbooks (S6)
