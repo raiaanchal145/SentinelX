@@ -1428,3 +1428,386 @@ ambiguous and needed a documented pick.
   `parsed.severity` when a parser sets it (only the email branch does)
   and otherwise falls back to `resolve_severity()` exactly as before;
   same shape for `raw_override` vs. the record's own `raw`/itself.
+
+
+## S7 Detection quality: report the real gap, don't hide it in the mix
+
+- **A realistic, representative mix across all 7 `attacks/` categories
+  was built, and the eval is allowed to fall short of the >= 0.80
+  threshold -- on purpose, confirmed with the project owner rather
+  than decided unilaterally.** `app/detection/builtin_rules.py` has
+  exactly 10 built-in rules; of the 7 `attacks/` generator categories,
+  only `brute_force` and `phishing_email` map to one. `password_spray`,
+  `port_scan`, `sql_injection`, and `xss` have **no matching detection
+  rule today** -- any representative scenario mix containing them will
+  under-recall. The alternative (skew the manifest toward only the
+  covered categories, or write new rules just to make the number look
+  good) would misrepresent what the product actually detects, which
+  matters more on an academic SOC project being evaluated than a green
+  checkmark. `backend/scripts/build_detection_eval_manifest.py` marks
+  each of the 4 as `known_gap: true` in `tests/data/manifest.json`;
+  `detection_eval.py`'s `compute_report()` buckets them into
+  `per_known_gap` (always reported, listed by name in both the
+  markdown report and the admin dashboard card) and excludes them from
+  `per_rule` (which would otherwise misleadingly show a 0% "floor" for
+  a rule that doesn't exist). The pytest wrapper
+  (`backend/tests/test_detection_pipeline_accuracy.py`) marks the
+  overall-threshold assertion `xfail(strict=False, reason=...)` for
+  the same reason: a real, documented, expected-to-miss result, not a
+  build failure to chase away by gaming the inputs. `strict=False`
+  means the day a rule covers one of these four, that test starts
+  passing again with no edit required here.
+
+- **Manifest reproducibility required converting every event's
+  timestamp to "seconds ago" at generation time, and fixing a
+  `set()`-ordering bug in `attacks/password_spray.py`.** STEP 1 says
+  "same seed, same files." `attacks/generators.py`'s
+  `random_recent_timestamp()` is seeded-deterministic for its *offset*
+  but anchors to `datetime.now()`, so two runs minutes apart would
+  otherwise write different absolute timestamps for identical
+  scenarios. `build_detection_eval_manifest.py`'s `_relative_events()`
+  strips each event's absolute `timestamp` and replaces it with a
+  rounded `_seconds_ago`, discarding the absolute value entirely;
+  `detection_eval.py`'s `_rehydrate()` reverses this onto *that run's*
+  "now" right before sending events through the real pipeline. Testing
+  this empirically (running the builder twice, a few seconds apart,
+  and diffing the output) caught a second bug the design alone would
+  have missed: `attacks/password_spray.py` built its username list via
+  `list(a_set)`, and Python's set iteration order is randomized per
+  process (`PYTHONHASHSEED`) regardless of `random.seed()`. Fixed to
+  `sorted(users)`; re-verified byte-identical across runs after the
+  fix.
+
+- **Five of the ten built-in rules had no `attacks/` generator at
+  all** (`new-local-user`, `service-installed`, `audit-log-cleared`,
+  `suspicious-process-path`, `admin-login-new-ip`) **-- new generators
+  were written to match each rule's exact condition**, read directly
+  from `builtin_rules.py` rather than guessed, so the manifest
+  genuinely exercises all 6 rule-backed categories (the 2 pre-existing
+  plus these 5), not just the 2 the old 13-sample set happened to
+  cover. Four of the five are malicious-only generators
+  (`generate_new_user`, `generate_service_installed`,
+  `generate_audit_log_cleared`): their rules have no `exclude` clause,
+  so there is no benign variant that would meaningfully exercise the
+  same code path (a benign "new user created" event looks identical
+  to a malicious one at the normalized-event level the rule sees --
+  the rule itself does not attempt that distinction, so neither does
+  the generator pretending to be its input).
+
+- **The "hard benign" cases named in STEP 1 are honest about what they
+  can and can't prove**, because two of the four assume detection
+  capabilities the product doesn't have yet:
+  - *"a vulnerability-scanner IP on the allow-list"*
+    (`generate_scanner_allowlisted` in `attacks/hard_benign.py`) does
+    NOT exercise any real allow-list logic -- none exists in
+    `app/detection/`. It is a TN for the same structural reason the
+    `port_scan` malicious scenarios are FN: there is no port-scan rule
+    at all, allow-listed or not. The scenario documents this in its
+    own docstring rather than implying a feature that isn't there.
+  - *"a legitimate admin login at night"*
+    (`generate_admin_login_new_ip_benign`) has no time-of-day signal
+    to exploit, because `admin-login-new-ip`'s condition is a plain
+    `app_login -> sudo_command` sequence with no hour-of-day field.
+    "At night" is narrative flavor on top of an ordinary benign
+    lone-login (no privileged follow-up); the generator's docstring
+    says so plainly.
+  - The other two -- *"a user with 3 honest failed logins"* and *"a
+    newsletter with many links"* -- map onto real logic as described:
+    3 failures is well under `repeated-failed-logins`'s 20-in-10-min
+    threshold, and `app.email_analysis.analyze_email()` only reads
+    structured `urls[]`/`headers{}` fields, so a same-org-domain
+    newsletter genuinely scores clean (0 signals), not just "benign by
+    construction."
+
+- **`GET /api/v1/detection/rules/quality`'s `analyst_confirmed_precision`
+  does not currently subtract a later `FALSE_POSITIVE` incident
+  closure from `converted`.** STEP 4 asks for both
+  `analyst_confirmed_precision = converted / (converted + dismissed)`
+  *and* `incidents_false_positive` (incidents later marked
+  `FALSE_POSITIVE`) as separate fields, and that is exactly what's
+  built: an alert converted into an incident that is later closed
+  `FALSE_POSITIVE` still counts as `converted` in the precision
+  formula, while also being counted in `incidents_false_positive`.
+  Folding the latter into the former (treating a closed-FP incident as
+  retroactively "not really converted") would need a decision about
+  which status transitions count and risks double-penalizing a rule
+  for an analyst's own later call -- out of scope for this prompt.
+  Both numbers are returned side by side precisely so a reader isn't
+  misled by the headline precision alone; `backend/tests/
+  test_detection_rule_quality.py`'s FP test documents this explicitly
+  rather than silently asserting the "wrong" number.
+
+- **The "Detection quality" dashboard card lives on the PLATFORM admin
+  dashboard, not an organization-scoped page, because the synthetic
+  eval it summarizes is platform-wide, not per-tenant.**
+  `backend/scripts/detection_eval.py` runs against synthetic attack
+  scenarios in dedicated per-scenario test organizations, not any real
+  tenant's data -- there is no organization for this number to belong
+  to. It is read from a plain JSON file
+  (`backend/data/detection_quality_latest.json`, written by the script
+  itself) rather than a new table, matching STEP 5's "no new table"
+  instruction; a fresh checkout that has never run the script shows an
+  explicit "not run yet" state rather than misleading zeros. The
+  SEPARATE, organization-scoped `GET /rules/quality` (STEP 4) feeds the
+  "Rule quality" column on the Detection rules page instead -- real
+  production outcomes, one tenant at a time, deliberately a different
+  number from the dashboard card's synthetic one.
+
+
+## Redis host port moved off 6379
+
+- **`docker-compose.yml`'s redis service now maps host port `16379`
+  to the container's internal `6379`, and `scripts/lib/docker.mjs`'s
+  `REDIS_PORT` constant (used only for the dev launcher's own TCP
+  health probe) was updated to match.** On at least one team member's
+  Windows machine, `netsh interface ipv4 show excludedportrange
+  protocol=tcp` showed 6379 permanently inside a Hyper-V/WSL2 dynamic
+  port exclusion range, so Docker could never bind it on the host side
+  (`listen tcp 0.0.0.0:6379: bind: ... forbidden by its access
+  permissions`) -- confirmed via `netstat -ano | findstr :6379` coming
+  back empty (nothing was actually using the port; Windows itself was
+  blocking the bind). The usual fix (`net stop winnat` / `net start
+  winnat` in an elevated shell) failed with "Access is denied" even
+  from a window opened as Administrator, so the admin-rights path
+  wasn't available on that machine. The container's own internal port
+  is unchanged -- `redis-cli` inside the container, and anything
+  reaching it by Docker service name, are unaffected; only the
+  host-side mapping moved. **Anyone pulling this needs to update their
+  own local `backend/.env`'s `REDIS_URL` from `redis://localhost:6379/0`
+  to `redis://localhost:16379/0`** (not committed, so it doesn't update
+  itself) -- `backend/.env.example`'s default was updated to match for
+  anyone setting up fresh.
+
+## S8a Auto-incident rule
+
+- **The auto-incident gate genuinely treats either column being NULL
+  as "skip that half" -- deliberately diverging from the existing
+  auto-ticket gate's real behavior, not from its own docstring.** The
+  `OrganizationSettings` model comment for `auto_ticket_min_confidence`
+  and this prompt's own CONTEXT both describe the auto-ticket pair as
+  "either column NULL means half the gate is off; both NULL disables
+  the feature" -- but `app.tickets.auto_ticket_eligible()` actually
+  requires BOTH `auto_ticket_threshold` and `auto_ticket_min_confidence`
+  to be set (`if min_severity is None or min_confidence is None:
+  return False`), an all-or-nothing gate that contradicts its own
+  documentation. That drift is pre-existing and out of scope here --
+  left untouched, just flagged in the model comment next to the new
+  columns so it isn't mistaken for precedent. `app.auto_incident._gate()`
+  instead implements STEP 3's own explicit wording ("confidence >= min
+  **when set**"): `auto_incident_threshold` set with
+  `auto_incident_min_confidence` NULL skips the confidence check
+  entirely. In practice this is also the ONLY way to get useful
+  behavior today, since nothing in this codebase ever sets
+  `Alert.confidence` yet (confirmed by grep across `app/`) -- a gate
+  that required both would make the feature permanently inert.
+
+- **No `category` on the auto-created incident.** STEP 3 says "severity
+  and category from the alert", but `Incident` has no `category`
+  column (only `Ticket` does), and `_create_incident`'s own local
+  `category` variable was already dead code before this change (never
+  passed into the `Incident(...)` constructor). Rather than add a new
+  migration for a field nothing reads, the auto-incident path omits
+  category -- consistent with every other incident-creation path
+  today.
+
+- **`incident_alerts.alert_id` gets a real unique index, which also
+  tightens the pre-existing manual `/incidents/from-alerts` endpoint.**
+  The old primary key `(incident_id, alert_id)` only stopped the same
+  alert linking twice to the SAME incident, not to two different OPEN
+  incidents -- a latent gap in the existing manual flow (no test
+  exercised it; `AlertStatus.converted` only gets set once an incident
+  is RESOLVED/CLOSED, so two still-open incidents could both claim one
+  NEW/TRIAGED alert). STEP 3 asks for real idempotency on the new
+  auto-incident path, and the correct fix is the same unique index
+  either way, so it was added once at the model/migration level rather
+  than reinvented as an application-level check used only by the new
+  code path. `migrations/versions/f3a4b5c6d7e8_auto_incident_rule.py`
+  includes a dedicated test proving the migration FAILS LOUDLY (not
+  silently) if a production database already has this latent
+  duplicate-link pattern, rather than silently dropping one of the
+  links.
+
+- **Folding an alert into an existing incident reuses the `link_change`
+  timeline entry type, not a new ad-hoc string.** The manual
+  `PATCH .../link` endpoint (`incidents.py`) already writes
+  `entry_type="link_change"` for "an alert/event/asset was linked to
+  this incident", and the frontend's `timelineEntryLabel()` has no
+  matching label for it today (it has a stale `"link"` key that no
+  backend code emits -- pre-existing drift, not touched here) --  it
+  falls through to showing the raw string. Rather than add a second,
+  parallel entry_type for the same real-world event ("an alert got
+  linked"), the auto-incident rule emits the same `link_change` type
+  with `metadata.reason = "auto-incident rule"` so a future fix to the
+  frontend label map fixes both call sites at once.
+
+- **"Open" incident statuses for the 60-minute linking window:** `NEW,
+  TRIAGED, INVESTIGATING, CONTAINMENT, REMEDIATION, VERIFICATION,
+  ESCALATED, REOPENED` -- excluding the terminal states `RESOLVED,
+  CLOSED, FALSE_POSITIVE, DUPLICATE`. `ESCALATED` and `REOPENED` both
+  transition onward to an active state in the incidents router's own
+  status-transition map, so they read as "still open, not yet put
+  away" rather than terminal. A judgment call, not dictated by the
+  prompt text -- flagged here in case a future reviewer disagrees.
+
+- **Idempotency is enforced by the unique index, not by application
+  logic alone.** `maybe_auto_incident()` checks `IncidentAlert` first
+  (so the common, non-racy case never reaches the database twice), but
+  the real guarantee against two concurrent calls for the same alert
+  is the unique index on `incident_alerts.alert_id`: the write path
+  (link-into-existing or create-new) runs inside `db.begin_nested()`
+  (a SAVEPOINT), and an `IntegrityError` from the race is caught and
+  swallowed there -- the OUTER transaction (shared with the hit writes
+  per `app.alerting`'s own docstring: "a failure rolls back hits and
+  alerts together") is never touched by that rollback.
+
+- **Hooked at alert creation only, not at every fold.** STEP 3 says
+  "after an alert is created or its severity is raised" -- but nothing
+  in `app.alerting` today ever raises an existing alert's severity
+  (the fold branch in `create_alerts_for_hits` only grows
+  `event_count`/`last_seen_at`, never `severity` or `confidence`), so
+  there is currently no code path where re-evaluating a folded alert
+  would change the gate's answer. `maybe_auto_incident()` is still
+  safe to call on every fold (idempotent either way) but is NOT hooked
+  there today, to avoid a database round-trip with no possible effect;
+  if a future change ever lets severity change post-creation, hooking
+  the fold branch too is a one-line addition.
+
+- **The merge endpoint's alert-link move needed a fix too, caught by
+  `test_merge_moves_links_and_marks_duplicate` once actually run
+  against a live database.** `POST /incidents/{id}/merge` used to move
+  each `IncidentAlert` row from the duplicate to the parent by
+  deleting the old row and inserting a new one -- harmless under the
+  old composite `(incident_id, alert_id)` primary key, but the new
+  global unique index on `alert_id` alone means that delete+insert can
+  briefly need two rows for the same `alert_id` within one flush (the
+  insert isn't guaranteed to execute after the delete) and trips the
+  constraint. Fixed by re-pointing the existing row's `incident_id` in
+  place instead -- the same row, never a transient duplicate, and
+  actually the more correct representation of "this link moved to a
+  different incident" to begin with. `IncidentEvent`/`IncidentAsset`
+  links in the same endpoint keep their original delete+insert shape,
+  since neither of those tables got a new uniqueness constraint here.
+
+- **Settings exposed via the existing S5 owner endpoint, not a new
+  one.** S5's `GET`/`PATCH /api/v1/organization/ai-settings` is already
+  merged (owner-only, validated, audited as `ai_settings.update`), so
+  `auto_incident_threshold`/`auto_incident_min_confidence` were added
+  there alongside the structurally-identical `auto_ticket_*` pair,
+  rather than introducing a second settings endpoint for the same
+  owner-only "Automation and AI" surface. No new UI is built here (the
+  prompt says the toggle comes with S5 and explicitly says not to
+  build UI in this prompt).
+
+## S9 Security hardening -- route classification + the generated matrix (STEP 1-2)
+
+- **`app/route_audit.py` is a new shared module, factored out of
+  `scripts/route_inventory.py`'s STEP-1 report.** It holds the route
+  classifier (`classify_route`, `walk_dependencies`, `closure_vars`,
+  `list_routes`) and the public allowlist (`EXPECTED_NO_SESSION_AUTH`),
+  importable from both the report script and
+  `backend/tests/test_route_matrix.py`. This matters specifically
+  because the two must never classify the same route two different
+  ways -- a shared source of truth instead of two copies that could
+  silently drift.
+- **Auth classification by dependency-tree introspection, not path
+  guessing.** `classify_route` walks `route.dependant.dependencies`
+  recursively looking for `app.scope.get_current_account` (however many
+  layers of `org_scope`/`require_module`/`require_roles`/`require_admin`/
+  `require_active_organization` wrap it) -> `"session"`; an endpoint
+  signature with a bare `authorization` parameter and no `Depends` chain
+  (the event-source/device-agent API-key paths, which authenticate by
+  hand inside the function body) -> `"manual-header"`; neither ->
+  `"none"`. `require_module(key, write=...)`'s module key and write flag
+  are recovered from that dependency's closure (`__closure__`/
+  `co_freevars` on the `_check` function `require_module` returns) since
+  FastAPI exposes no other way to get `key`/`write` back out of an
+  already-built dependency graph.
+- **STEP 1 live run found 171 routes, 2 outside the prompt's named
+  public allowlist, both confirmed legitimate**: `GET
+  /api/v1/devices/consent-categories` (static, non-sensitive reference
+  data, explicitly under a `# Public / Preview Endpoints` comment) and
+  `GET /api/v1/devices/enrollment-tokens/{token}/preview` (the device-
+  enrollment analogue of the already-public invite lookup -- a single-
+  use token in the path is the de facto authentication: 404 unknown,
+  410 revoked/expired). Both added to `EXPECTED_NO_SESSION_AUTH`. Every
+  other route matched "session" as expected -- no real gap found.
+- **STEP 2(a)/(b) are parametrized differently on purpose.** Every
+  backend test pays a full schema create/drop per test function
+  (conftest.py's `db_session` fixture, NullPool, one event loop per
+  test -- see its own docstring). (a) parametrizes one test id per
+  route (~155 of them): cheap per instance (one HTTP call, no DB
+  writes beyond the schema itself) and names the regressing route
+  directly, which matters most for a security gate. (b) would be the
+  same ~155 routes times 5 account kinds times 2 soc_modes if
+  parametrized the same way (~1500 schema create/drops) for a check
+  that's cheap to batch internally, so it instead parametrizes only by
+  (account kind, soc_mode) -- 10 instances -- and loops every module-
+  gated route inside each, collecting every mismatch into one
+  assertion. A single run still names every offending route, just
+  inside one failure message per (account, soc_mode) instead of one
+  test id per (route, account, soc_mode) triple.
+- **(b)'s oracle is `get_effective_access()` itself, not a hand-copied
+  role table.** The test computes `expected_blocked = level is None or
+  (write and level != "write")` from the SAME function
+  `require_module`'s `_check()` calls in production, then independently
+  re-derives the pass/fail expectation and compares it against the real
+  HTTP response. This is not circular: a bug in `_check()`'s own
+  comparison logic (e.g. an inverted condition) would still be caught,
+  because the test's "should this be blocked" formula is written
+  independently in the test itself, with `get_effective_access()`'s
+  *data* (not its *decision*) as the only shared input. It does mean
+  `get_effective_access()` itself is trusted as ground truth for what
+  access SHOULD be -- a bug in the role-default table or the org/user
+  override logic inside that function would not be caught by this test
+  (it would need a separate, narrower unit test against
+  `ROLE_DEFAULT_MODULES` directly, which this pass didn't add).
+  `super_admin`/`platform_soc_analyst` are excluded from the matrix
+  entirely: `require_module`'s own `_check()` returns early for them
+  (access.py's own module docstring), so there is no (role, module)
+  outcome to assert.
+- **(c)'s fixture registry covers 9 resource types across 11 GET-by-id
+  routes**: incidents, alerts, assets, devices, event-sources (both
+  `/{source_id}` and `/{source_id}/keys`), events (SecurityEvent),
+  approvals, tickets, and reports (both `/{report_id}` and
+  `/{report_id}/csv`). Incident/Alert/Asset/DeviceEnrollment/
+  EventSource/SecurityEvent/Approval are built by direct ORM
+  construction, mirroring the exact field sets already established in
+  `test_incidents.py`/`test_admin_oversight.py`/`test_events_access.py`/
+  `test_stats_overview.py`; Ticket/Report go through the real API
+  (`POST /api/v1/tickets`, `POST /api/v1/reports/generate`) since both
+  have enough creation-time business logic (ticket numbering, report
+  snapshotting) that re-deriving it via direct ORM would drift from the
+  real thing. **Deliberately excluded, not "not covered"**:
+  `admin_organizations.py`'s 5 `/{organization_id}...` routes --
+  they're platform-admin-gated (`require_platform_admin`/
+  `require_super_admin`), never reachable by an ordinary
+  `organization_admin`/user session token at all, so there is no "org
+  B's own token" shape for them; the real analogous risk
+  (`platform_soc_analyst`'s assigned-vs-unassigned organization
+  visibility) is already covered by existing tests in
+  `test_assets.py`/`test_incidents.py`. **Genuinely not covered** (time-
+  boxed out of this pass, printed by the test as "NOT COVERED" rather
+  than silently passed): the two evidence-download routes
+  (`incidents.py` and `tickets.py`'s `.../evidence/{evidence_id}/
+  download`) -- both need a second, nested evidence-record fixture this
+  pass didn't build.
+- **Needs a live pytest run to confirm** (this was all written and
+  `py_compile`-checked against the real repo via the device bridge, but
+  never executed -- no way to run the Windows venv's `pytest` from this
+  session): the FastAPI dependency-resolution-order claim behind (a)
+  and the path-substitution approach (verified by reading
+  `solve_dependencies()` in this checkout's own
+  `.venv/Lib/site-packages/fastapi/dependencies/utils.py` -- confirmed
+  that **all** of a route's own `Depends(...)` sub-dependencies resolve
+  or raise, in a loop, strictly before that route's own
+  path/query/header/body parameters are parsed at all -- so an
+  unauthenticated request 401s before a dummy UUID path param or an
+  empty JSON body could ever cause an unrelated 422), the
+  `_dummy_path`/single-param-substitution approach for (c)'s isolation
+  check (each registered path pattern has exactly one placeholder, so a
+  blanket regex substitution is safe, but this hasn't been exercised
+  against the real, running app), and whether every role in every
+  soc_mode in (b) actually logs in and reaches its target route without
+  an unrelated 500 (an account/org combination this pass didn't think
+  through, e.g. a role with zero modules enabled hitting a route this
+  pass assumed would just 403 cleanly).

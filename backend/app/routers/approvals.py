@@ -153,8 +153,9 @@ async def list_approvals(
 async def get_approval(
     approval_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    scope: Scope = Depends(_decide_gate),
+    decided: tuple[Scope, Organization] = Depends(_decide_gate),
 ):
+    scope, _org = decided
     approval = (
         await db.execute(
             select(Approval).where(

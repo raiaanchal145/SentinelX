@@ -690,7 +690,24 @@ class OrganizationSettings(Base):
     # ticket when severity >= auto_ticket_threshold AND confidence >=
     # auto_ticket_min_confidence. Either column NULL = "that half of the
     # gate is off" -- both NULL disables the feature for the organization.
+    # (app.tickets.auto_ticket_eligible() actually requires BOTH to be
+    # set today -- a pre-existing drift from this comment, not touched
+    # here; see docs/DECISIONS.md "S8a Auto-incident rule".)
     auto_ticket_min_confidence: Mapped[float | None] = mapped_column(Float)
+    # Auto-incident creation (S8a): a new/escalated alert auto-creates
+    # (or folds into an open) incident when severity >=
+    # auto_incident_threshold and, when auto_incident_min_confidence is
+    # also set, alert.confidence >= that value. Unlike the auto-ticket
+    # pair above, this one genuinely treats either column being NULL as
+    # "skip that half of the gate" (STEP 3's own wording) -- in practice
+    # that means leaving auto_incident_min_confidence NULL is the only
+    # way to get useful behavior today, since nothing in this codebase
+    # ever sets Alert.confidence yet. Both NULL disables the feature
+    # (fail closed).
+    auto_incident_threshold: Mapped[EventSeverity | None] = mapped_column(
+        Enum(EventSeverity, name="event_severity")
+    )
+    auto_incident_min_confidence: Mapped[float | None] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -1302,8 +1319,18 @@ class IncidentAlert(Base):
     incident_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("incidents.id", ondelete="CASCADE"), primary_key=True
     )
+    # S8a: unique on its own (not just as half of the composite PK
+    # above) -- one alert belongs to at most one incident, ever. See
+    # migrations/versions/f3a4b5c6d7e8_auto_incident_rule.py and
+    # docs/DECISIONS.md "S8a Auto-incident rule" for why this also
+    # tightens the pre-existing manual POST /incidents/from-alerts
+    # flow, not just the new auto-incident path.
     alert_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("alerts.id", ondelete="CASCADE"), primary_key=True
+    )
+
+    __table_args__ = (
+        Index("uq_incident_alerts_alert_id", "alert_id", unique=True),
     )
 
 

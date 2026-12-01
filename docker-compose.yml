@@ -34,7 +34,18 @@ services:
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6379:6379"
+      # Host port 16379, not the standard 6379: some Windows machines
+      # have 6379 permanently inside a Hyper-V/WSL2 dynamic port
+      # exclusion range (`netsh interface ipv4 show excludedportrange
+      # protocol=tcp`), which blocks Docker from ever binding it there
+      # -- not fixable with `net stop/start winnat` when that also
+      # needs elevation you don't have. The container's OWN internal
+      # port is still 6379 (redis-cli inside the container, and any
+      # other container reaching it by service name, are unaffected);
+      # only the host-side mapping moved. See docs/DECISIONS.md
+      # "Redis host port moved off 6379" and update backend/.env's
+      # REDIS_URL to match if you're pulling this for the first time.
+      - "16379:6379"
     volumes:
       - redisdata:/data
     healthcheck:

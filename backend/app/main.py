@@ -1,5 +1,6 @@
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -72,6 +73,36 @@ def configure_cors(target: FastAPI) -> None:
 configure_cors(app)
 
 
+# S9 STEP 4: a generic cap on request body size, applied to every route
+# except the two kinds that already enforce their own, purpose-built
+# limit -- event ingestion (events_max_request_bytes, batch-size aware;
+# see routers/events.py) and the evidence-upload endpoints
+# (evidence_max_upload_mb, file-content aware; see evidence.py). Without
+# this, any other JSON endpoint (authenticated or anonymous) would
+# accept an arbitrarily large body.
+MAX_REQUEST_BODY_BYTES = 1_048_576  # ~1 MiB
+
+
+def _body_limit_exempt(path: str) -> bool:
+    return path == "/api/v1/events" or path.endswith("/evidence/upload")
+
+
+@app.middleware("http")
+async def limit_request_body_size(request: Request, call_next):
+    if _body_limit_exempt(request.url.path):
+        return await call_next(request)
+
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > MAX_REQUEST_BODY_BYTES:
+        return JSONResponse({"detail": "Request body too large."}, status_code=413)
+
+    body = await request.body()
+    if len(body) > MAX_REQUEST_BODY_BYTES:
+        return JSONResponse({"detail": "Request body too large."}, status_code=413)
+
+    return await call_next(request)
+
+
 @app.middleware("http")
 async def add_security_headers(request, call_next):
     """Basic hardening headers applied to every response."""
@@ -79,7 +110,23 @@ async def add_security_headers(request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-XSS-Protection"] = "1; mode=block"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    # "no-referrer" rather than the old "strict-origin-when-cross-origin"
+    # (S9 STEP 4): this API never needs the Referer header itself, and a
+    # cross-origin request from here (e.g. a link out of an alert/report)
+    # should not leak which internal page the request came from either.
+    response.headers["Referrer-Policy"] = "no-referrer"
+    # Minimal allow-list: this is a JSON API with no first-party use of
+    # any of these browser features, so every one of them is denied
+    # outright rather than left to the browser's own defaults.
+    response.headers["Permissions-Policy"] = (
+        "geolocation=(), microphone=(), camera=(), payment=(), usb=(), interest-cohort=()"
+    )
+    if settings.env.lower() == "prod":
+        # Only sent for ENV=prod (never dev, where the frontend is
+        # plain http://localhost -- HSTS would otherwise force https on
+        # a dev box that doesn't serve it): tells the browser to require
+        # https for this host for a year, including subdomains.
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
 

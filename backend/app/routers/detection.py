@@ -12,6 +12,13 @@ PATCH  /api/v1/detection/rules/{id}/enabled -- the organization owner
                                       their organization; audited
                                       (detection_rule.enable /
                                       detection_rule.disable).
+GET    /api/v1/detection/rules/quality -- S7: production-side,
+                                      no-ground-truth-needed precision
+                                      per rule over a window, from real
+                                      analyst outcomes (dismissed vs.
+                                      converted-to-incident), not from
+                                      the synthetic eval in
+                                      backend/scripts/detection_eval.py.
 
 Custom rule creation is deliberately NOT here (P24): this router only
 reads rules and flips per-organization settings. Platform accounts are
@@ -26,9 +33,9 @@ import uuid
 from datetime import timedelta
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, ValidationError as PydanticValidationError, field_validator, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.access import require_active_organization
@@ -37,7 +44,19 @@ from app.database import get_db
 from app.detection.definitions import parse_definition
 from app.detection.engine import _normalized_event_view
 from app.detection.evaluators import evaluate
-from app.models import DetectionRule, EventSeverity, OrganizationRuleSetting, RuleHit, SecurityEvent, UserRole
+from app.models import (
+    Alert,
+    AlertStatus,
+    DetectionRule,
+    EventSeverity,
+    Incident,
+    IncidentAlert,
+    IncidentStatus,
+    OrganizationRuleSetting,
+    RuleHit,
+    SecurityEvent,
+    UserRole,
+)
 from app.scope import Scope
 from app.timeutils import utcnow
 
@@ -532,4 +551,127 @@ async def test_rule_dry_run(
             {"group_key": m.group_key, "event_count": len(m.event_ids)}
             for m in matches[:20]
         ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# S7 STEP 4: analyst-confirmed precision per rule (production data, no
+# ground truth needed -- the synthetic confusion matrix lives in
+# backend/scripts/detection_eval.py / docs/reports/detection-quality.md
+# instead).
+# ---------------------------------------------------------------------------
+
+QUALITY_WINDOW_DEFAULT_DAYS = 30
+QUALITY_WINDOW_MAX_DAYS = 365
+
+
+@router.get("/rules/quality")
+async def rule_quality(
+    window_days: int = Query(QUALITY_WINDOW_DEFAULT_DAYS, ge=1, le=QUALITY_WINDOW_MAX_DAYS),
+    db: AsyncSession = Depends(get_db),
+    scope: Scope = Depends(require_active_organization),
+) -> dict:
+    """Per-rule, org-scoped, over the trailing `window_days`:
+
+    - alerts_created: every alert this org got from the rule in the
+      window (kind="detection" only -- correlation alerts have no
+      detection_rule_id).
+    - dismissed / converted: the analyst's own call on each alert --
+      the proxy for a real false positive / true positive, since there
+      is no labelled ground truth in production.
+    - incidents_false_positive: of the alerts converted into an
+      incident, how many of those incidents were LATER marked
+      FALSE_POSITIVE by an analyst -- catches the case where
+      conversion looked right at the time but the investigation proved
+      otherwise.
+    - analyst_confirmed_precision = converted / (converted + dismissed),
+      null when that denominator is 0 (nothing to judge the rule on yet
+      -- never reported as 0, which would read as "this rule is bad"
+      rather than "no data").
+
+    Every builtin + this organization's own rule is listed, including
+    ones with zero alerts in the window (counts 0, precision null) --
+    same "show every rule" convention as GET /rules.
+    """
+    if scope.organization_id is None:
+        raise _err("platform_admin_not_supported", "Platform accounts cannot read detection rules here.", 403)
+
+    window_start = utcnow() - timedelta(days=window_days)
+
+    rules = (
+        (
+            await db.execute(
+                select(DetectionRule).where(
+                    (DetectionRule.organization_id.is_(None))
+                    | (DetectionRule.organization_id == scope.organization_id)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    counts_rows = (
+        await db.execute(
+            select(
+                Alert.detection_rule_id,
+                func.count().label("alerts_created"),
+                func.sum(case((Alert.status == AlertStatus.dismissed, 1), else_=0)).label("dismissed"),
+                func.sum(case((Alert.status == AlertStatus.converted, 1), else_=0)).label("converted"),
+            )
+            .where(
+                Alert.organization_id == scope.organization_id,
+                Alert.detection_rule_id.isnot(None),
+                Alert.created_at >= window_start,
+            )
+            .group_by(Alert.detection_rule_id)
+        )
+    ).all()
+    counts_by_rule = {
+        row.detection_rule_id: {
+            "alerts_created": row.alerts_created,
+            "dismissed": row.dismissed,
+            "converted": row.converted,
+        }
+        for row in counts_rows
+    }
+
+    fp_rows = (
+        await db.execute(
+            select(Alert.detection_rule_id, func.count(func.distinct(Alert.id)))
+            .join(IncidentAlert, IncidentAlert.alert_id == Alert.id)
+            .join(Incident, Incident.id == IncidentAlert.incident_id)
+            .where(
+                Alert.organization_id == scope.organization_id,
+                Alert.detection_rule_id.isnot(None),
+                Alert.created_at >= window_start,
+                Incident.status == IncidentStatus.false_positive,
+            )
+            .group_by(Alert.detection_rule_id)
+        )
+    ).all()
+    fp_by_rule = {rule_id: count for rule_id, count in fp_rows}
+
+    out = []
+    for rule in rules:
+        c = counts_by_rule.get(rule.id, {"alerts_created": 0, "dismissed": 0, "converted": 0})
+        denom = c["converted"] + c["dismissed"]
+        out.append(
+            {
+                "id": str(rule.id),
+                "name": rule.name,
+                "severity": rule.severity.value if hasattr(rule.severity, "value") else rule.severity,
+                "builtin": rule.organization_id is None,
+                "alerts_created": c["alerts_created"],
+                "dismissed": c["dismissed"],
+                "converted": c["converted"],
+                "incidents_false_positive": fp_by_rule.get(rule.id, 0),
+                "analyst_confirmed_precision": (c["converted"] / denom) if denom > 0 else None,
+            }
+        )
+
+    return {
+        "window_days": window_days,
+        "window_start": window_start.isoformat(),
+        "rules": out,
     }

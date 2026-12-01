@@ -30,8 +30,8 @@ from alembic.config import Config
 
 from app.config import settings
 
-MIGRATION_HEAD = "f1a2b3c4d5e6"  # sessions.last_seen_at + 2FA columns -- P25 (bumped each new migration)
-PREVIOUS_REVISION = "e8f9a0b1c2d3"  # -1 from HEAD lands on the admin oversight query indexes migration -- P22
+MIGRATION_HEAD = "f3a4b5c6d7e8"  # auto-incident rule gates + incident_alerts unique index -- S8a (bumped each new migration)
+PREVIOUS_REVISION = "f1a2b3c4d5e6"  # -1 from HEAD lands on sessions.last_seen_at + 2FA columns -- P25
 SCRATCH_DB = "sentinelx_migration_scratch"
 
 
@@ -116,7 +116,7 @@ async def test_upgrade_empty_populated_and_downgrade(monkeypatch):
             assert pending_table is None
 
         # ------------------------------------------------------------
-        # 2. Downgrade -1 (the spec's own gate): back to e8f9a0b1c2d3.
+        # 2. Downgrade -1 (the spec's own gate): back to f1a2b3c4d5e6.
         #    f1a2b's downgrade drops the P25 columns (last_seen_at,
         #    2FA) and leaves the invite-only state (enum without
         #    'pending', pending_registrations gone) untouched -- those

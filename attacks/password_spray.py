@@ -26,7 +26,12 @@ def generate_password_spray(count: int = 30) -> list[dict]:
     users = set()
     while len(users) < count:
         users.add(random_username())
-    user_list = list(users)
+    # S7: sorted(), not list() -- a plain set's iteration order is
+    # randomized per-process (PYTHONHASHSEED) even under a fixed
+    # random.seed(), which silently broke build_detection_eval_manifest.py's
+    # "same seed, same file" reproducibility requirement. Sorting fixes the
+    # order without changing which usernames get picked.
+    user_list = sorted(users)
 
     events = []
     for i in range(count):

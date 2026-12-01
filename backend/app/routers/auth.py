@@ -55,15 +55,35 @@ router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 CODE_TTL_MINUTES = 10
 RESEND_THROTTLE_SECONDS = 60
+FORGOT_PASSWORD_THROTTLE_SECONDS = 60
 MAX_VERIFY_ATTEMPTS = 5
+MAX_2FA_ATTEMPTS = 5
+MAX_RESET_ATTEMPTS = 5
+MAX_LOGIN_FAILURES_PER_IP = 10
+LOGIN_IP_WINDOW_MINUTES = 15
 
 # Anonymous, in-memory, best-effort throttles -- enough to blunt code
 # guessing and email-bombing from this surface without introducing a
 # dependency. Codes are 6 random digits, single-use and short-lived, so
 # the real brute-force defense is the code itself; this only stops a
 # client from hammering resend/verify in a tight loop.
+#
+# S9 STEP 4 extends the same pattern to login-2fa code guessing,
+# password-reset code guessing, forgot-password email-bombing (now also
+# per IP, not just per account) and a per-IP cap on failed logins --
+# the last one catches an attacker spreading single guesses across many
+# different accounts from one source, which the existing per-account
+# lockout below can never see. All of it is single-process, in-memory
+# and best-effort by design (see docs/SECURITY.md): it resets on
+# restart and isn't shared across multiple API processes, which is an
+# accepted, documented limitation for this project's scale.
 _resend_last_sent: dict[str, float] = {}
 _verify_attempts: dict[str, tuple[int, float]] = {}
+_2fa_attempts: dict[str, tuple[int, float]] = {}
+_reset_attempts: dict[str, tuple[int, float]] = {}
+_login_failures_by_ip: dict[str, tuple[int, float]] = {}
+_forgot_password_last_sent: dict[str, float] = {}
+_forgot_password_last_sent_by_ip: dict[str, float] = {}
 
 
 class LoginRequest(BaseModel):
@@ -167,15 +187,45 @@ def _throttled(key: str, table: dict[str, float], seconds: int) -> bool:
     return last is not None and (now - last) < seconds
 
 
-def _verify_attempts_exhausted(email: str) -> bool:
-    """Capped verify attempts per email within a 10-minute window."""
+def _attempts_exhausted(
+    key: str, table: dict[str, tuple[int, float]], max_attempts: int, window_minutes: int
+) -> bool:
+    """
+    Shared by every capped-attempt counter on this surface (email
+    verification, login-2fa code entry, password-reset code entry): at
+    most `max_attempts` calls per `key` in a rolling `window_minutes`
+    window, after which the caller is expected to invalidate whatever
+    code it was guessing. Records this call as an attempt regardless of
+    outcome -- callers reset/pop their own table entry on success.
+    """
     now = time.monotonic()
-    count, window_start = _verify_attempts.get(email, (0, now))
-    if now - window_start > CODE_TTL_MINUTES * 60:
+    count, window_start = table.get(key, (0, now))
+    if now - window_start > window_minutes * 60:
         count, window_start = 0, now
     count += 1
-    _verify_attempts[email] = (count, window_start)
-    return count > MAX_VERIFY_ATTEMPTS
+    table[key] = (count, window_start)
+    return count > max_attempts
+
+
+def _verify_attempts_exhausted(email: str) -> bool:
+    """Capped verify attempts per email within a 10-minute window."""
+    return _attempts_exhausted(email, _verify_attempts, MAX_VERIFY_ATTEMPTS, CODE_TTL_MINUTES)
+
+
+def _client_ip(request: Request) -> str:
+    """
+    Best-effort caller IP: the first hop of X-Forwarded-For (set by a
+    reverse proxy/load balancer in front of the API) when present, else
+    the direct socket peer, else a safe fallback for a transport that
+    exposes neither (some ASGI test clients). Used only for throttling
+    heuristics below, never for authorization decisions.
+    """
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        return xff.split(",")[0].strip()
+    if request.client:
+        return request.client.host
+    return "127.0.0.1"
 
 
 @router.post("/verify-email", response_model=UserOut)
@@ -263,13 +313,7 @@ async def _create_user_session(
     account_type: str,
     request: Request,
 ) -> tuple[str, Session]:
-    client_ip = request.headers.get("x-forwarded-for")
-    if client_ip:
-        client_ip = client_ip.split(",")[0].strip()
-    elif request.client:
-        client_ip = request.client.host
-    else:
-        client_ip = "127.0.0.1"
+    client_ip = _client_ip(request)
 
     ua = (request.headers.get("user-agent") or "Unknown Device")[:300]
     session_id = uuid.uuid4()
@@ -312,6 +356,21 @@ async def login(payload: LoginRequest, request: Request, db: AsyncSession = Depe
     account, account_type = await _account_by_email(db, email)
 
     if not account or not verify_password(payload.password, account.password_hash):
+        # Per-IP failure cap (S9 STEP 4): catches an attacker spreading
+        # single guesses across many different accounts from one
+        # source, which the per-account lockout just below can't see on
+        # its own (it only trips after repeated misses on ONE account).
+        # Checked -- and counted -- before the per-account logic so a
+        # caller that's already over the IP cap is turned away without
+        # also chewing through this account's own 3-attempt budget.
+        if _attempts_exhausted(
+            _client_ip(request), _login_failures_by_ip, MAX_LOGIN_FAILURES_PER_IP, LOGIN_IP_WINDOW_MINUTES
+        ):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts from this network. Please try again later.",
+            )
+
         # Only track wrong-password attempts against a real, currently
         # loggable-into account -- an unverified/deactivated account is
         # already blocked below, so there's nothing to lock further.
@@ -443,11 +502,25 @@ async def login_2fa(payload: Login2FaRequest, request: Request, db: AsyncSession
     if now > account.two_factor_code_expires_at:
         raise HTTPException(status_code=400, detail="Two-factor code has expired. Please log in again.")
 
+    # Attempt cap (S9 STEP 4): at most MAX_2FA_ATTEMPTS guesses against
+    # this account's current code, then the code itself is invalidated
+    # -- the caller has to log in again (password + a fresh emailed
+    # code) rather than keep guessing within the original 10-minute TTL.
+    if _attempts_exhausted(str(account.id), _2fa_attempts, MAX_2FA_ATTEMPTS, CODE_TTL_MINUTES):
+        account.two_factor_code = None
+        account.two_factor_code_expires_at = None
+        await db.commit()
+        raise HTTPException(
+            status_code=400,
+            detail="Too many incorrect codes. Please log in again.",
+        )
+
     if payload.code.strip() != account.two_factor_code:
         raise HTTPException(status_code=400, detail="Incorrect two-factor security code.")
 
     account.two_factor_code = None
     account.two_factor_code_expires_at = None
+    _2fa_attempts.pop(str(account.id), None)
     await db.commit()
 
     token, _ = await _create_user_session(db, account, account_type, request)
@@ -498,14 +571,27 @@ async def me(scope: Scope = Depends(org_scope), db: AsyncSession = Depends(get_d
 
 
 @router.post("/forgot-password")
-async def forgot_password(payload: ForgotPasswordRequest, db: AsyncSession = Depends(get_db)):
+async def forgot_password(payload: ForgotPasswordRequest, request: Request, db: AsyncSession = Depends(get_db)):
     """
     Emails a 10-minute password-reset code. Deliberately answers a
     known and an unknown email with the same generic message -- the old
     explicit 404 "No account found with this email" enabled email
     enumeration on an anonymous endpoint.
+
+    S9 STEP 4: throttled both per email and per IP (mirroring
+    resend-verification's existing per-email pattern) -- previously
+    unthrottled, so any caller could trigger unlimited reset emails to
+    an arbitrary address, or spam the mail path, with no limit at all.
+    A throttled call gets the exact same generic response as a real
+    send, so the throttle itself reveals nothing.
     """
     email = payload.email.strip().lower()
+    client_ip = _client_ip(request)
+
+    email_throttled = _throttled(email, _forgot_password_last_sent, FORGOT_PASSWORD_THROTTLE_SECONDS)
+    ip_throttled = _throttled(client_ip, _forgot_password_last_sent_by_ip, FORGOT_PASSWORD_THROTTLE_SECONDS)
+    if email_throttled or ip_throttled:
+        return {"message": "If that email has an account, a password reset code is in your inbox."}
 
     account, _account_type = await _account_by_email(db, email)
 
@@ -545,6 +631,19 @@ async def reset_password(payload: ResetPasswordRequest, db: AsyncSession = Depen
     if datetime.now(timezone.utc) > account.password_reset_code_expires_at:
         raise HTTPException(status_code=400, detail="This code has expired. Please request a new one.")
 
+    # Attempt cap (S9 STEP 4): at most MAX_RESET_ATTEMPTS guesses against
+    # this email's current reset code, then it's invalidated -- the
+    # caller has to request a fresh one via /forgot-password rather than
+    # keep guessing within the original 10-minute TTL.
+    if _attempts_exhausted(email, _reset_attempts, MAX_RESET_ATTEMPTS, CODE_TTL_MINUTES):
+        account.password_reset_code = None
+        account.password_reset_code_expires_at = None
+        await db.commit()
+        raise HTTPException(
+            status_code=400,
+            detail="Too many incorrect codes. Please request a new one.",
+        )
+
     if code != account.password_reset_code:
         raise HTTPException(status_code=400, detail="Incorrect verification code.")
 
@@ -552,6 +651,7 @@ async def reset_password(payload: ResetPasswordRequest, db: AsyncSession = Depen
     account.password_reset_code = None
     account.password_reset_code_expires_at = None
     account.failed_login_attempts = 0
+    _reset_attempts.pop(email, None)
     await db.commit()
 
     return {"message": "Password reset. You can now log in with your new password."}

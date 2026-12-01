@@ -302,6 +302,12 @@ async def create_alerts_for_hits(
                     "related_id": alert.id,
                 },
             )
+        # S8a: evaluate the auto-incident rule for this brand-new
+        # alert, in the same transaction (see module docstring).
+        from app.auto_incident import maybe_auto_incident
+
+        await maybe_auto_incident(db, organization_id=organization_id, alert=alert)
+
         created += 1
         created_alerts.append(alert.id)
 
@@ -483,6 +489,13 @@ async def run_correlations(
                 detail={"correlation_id": str(correlation.id), "grouped_alerts": [str(a.id) for a in picks]},
             )
         )
+        # S8a: a correlation alert is always EventSeverity.high (see
+        # the constructor above) -- still goes through the same gate,
+        # same as a detection alert.
+        from app.auto_incident import maybe_auto_incident
+
+        await maybe_auto_incident(db, organization_id=organization_id, alert=correlated)
+
         created += 1
         created_alerts.append(correlated.id)
 

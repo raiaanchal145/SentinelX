@@ -544,6 +544,52 @@ structural; Redis down degrades to in-memory windows (a detection may
 be delayed, never fabricated). A disabled rule never fires, and a
 replayed batch (already-deduplicated events) evaluates nothing new.
 
+### `GET /api/v1/detection/rules/quality` (S7)
+
+Production-side, org-scoped precision per rule over a trailing window
+(`?window_days=1..365`, default 30) -- no labelled ground truth
+needed, unlike the synthetic eval below. Every builtin + the
+organization's own rule is listed, including ones with zero alerts in
+the window:
+
+```json
+{
+  "window_days": 30, "window_start": "...",
+  "rules": [
+    {
+      "id": "uuid", "name": "...", "severity": "high", "builtin": true,
+      "alerts_created": 12, "dismissed": 3, "converted": 7,
+      "incidents_false_positive": 1,
+      "analyst_confirmed_precision": 0.7
+    }
+  ]
+}
+```
+
+- `dismissed` / `converted` are the analyst's own call on each alert --
+  the real-world proxy for false positive / true positive, since
+  production has no labelled ground truth.
+- `incidents_false_positive`: of the alerts converted into an
+  incident, how many of those incidents were LATER marked
+  `FALSE_POSITIVE`. Reported alongside the headline number rather than
+  subtracted from it (see docs/DECISIONS.md "S7 Detection quality") --
+  `analyst_confirmed_precision` does not currently back out a closure
+  that happened after conversion.
+- `analyst_confirmed_precision = converted / (converted + dismissed)`,
+  `null` when that denominator is 0 (nothing to judge the rule on yet
+  -- never reported as `0`, which would misleadingly read as "this
+  rule is bad").
+- Read access matches `GET /rules` (owner or security_manager, not
+  locked to owner-only); platform accounts get `403
+  platform_admin_not_supported`.
+- For the SYNTHETIC confusion matrix (TP/TN/FP/FN against labelled
+  attack scenarios through the real detection pipeline), see
+  `backend/scripts/detection_eval.py` and the generated
+  `docs/reports/detection-quality.md` -- a different, complementary
+  measurement from this endpoint's real production data. How to
+  re-run it, read the numbers, and its honest limitations:
+  `docs/reports/detection-eval-howto.md`.
+
 ### Detection error code reference
 
 | Code | Status | Where |
@@ -1479,7 +1525,7 @@ absence of a PATCH route.
 |---|---|---|
 | `custom_rule_write_required` | 403 | `detection.py`: non-owner attempted POST/PATCH/DELETE on `/rules` |
 | `custom_rule_limit_reached` | 400 | `detection.py`: organization already has 50 custom rules |
-| `invalid_confidence` | 400 | `organization.py`: `auto_ticket_min_confidence` outside [0, 1] |
+| `invalid_confidence` | 400 | `organization.py`: `auto_ticket_min_confidence` or `auto_incident_min_confidence` outside [0, 1] |
 | `sla_policies_read_required` | 403 | `sla_policies.py`: caller is neither owner nor security_manager |
 
 ## Email analysis and remediation playbooks (S6)
@@ -1550,3 +1596,78 @@ service installed, and suspicious download.
   `POST /api/v1/incidents/{id}/actions` flow (see "Approvals and
   Response Actions API" above) -- there is no new execution path, and
   nothing a playbook step names ever runs without that approval gate.
+
+## Auto-incident rule (S8a)
+
+An alert (detection or correlation) can auto-create -- or auto-fold
+into -- an incident with no analyst involved, right after it's
+created, in the same worker transaction as the alert itself
+(`app.auto_incident.maybe_auto_incident()`, called from
+`app.alerting.create_alerts_for_hits()` and `.run_correlations()`).
+Fails closed: a missing settings row, or both gate columns `null`,
+means the feature does nothing.
+
+**Gate** (`organization_settings.auto_incident_threshold` an
+`EventSeverity` or `null`, `auto_incident_min_confidence` 0-1 or
+`null`): both `null` disables the feature; `auto_incident_threshold`
+set alone requires `alert.severity >= threshold` and skips the
+confidence check entirely (unlike the existing auto-ticket pair, this
+gate really does treat either column being `null` as "skip that
+half" -- see `docs/DECISIONS.md` "S8a Auto-incident rule"). A
+dismissed alert, or one already linked to an incident, never passes.
+
+**Link vs create**: an OPEN incident (`NEW`, `TRIAGED`,
+`INVESTIGATING`, `CONTAINMENT`, `REMEDIATION`, `VERIFICATION`,
+`ESCALATED`, or `REOPENED`) of the same organization, covering the
+same `primary_asset_id` OR sharing a linked alert's
+`detection_rule_id`, opened within the last 60 minutes, gets the alert
+folded in (`IncidentAlert` row + an `entry_type="link_change"`
+timeline entry, same type the manual `PATCH .../link` endpoint already
+uses, with `metadata.reason = "auto-incident rule"`). Otherwise a new
+incident is created through the same shared `_create_incident()`
+builder manual creation and `/incidents/from-alerts` already use --
+title from the alert, severity from the alert, `created_by_type =
+ActorType.system`, audited as `incident.auto_create` (not
+`incident.create`) -- so the existing auto-ticket gate in
+`_create_incident()` runs unchanged on the new incident, exactly as on
+any other incident.
+
+**Idempotent**: `incident_alerts.alert_id` has a unique index (see
+migration below) -- reprocessing the same alert never creates a second
+incident or a second link, including under concurrent processing
+(enforced with a `db.begin_nested()` SAVEPOINT around the write,
+catching the race's `IntegrityError` without touching the outer
+transaction shared with the alert/hit writes).
+
+**Visibility**: unaffected -- the incident's `organization_id` is set
+exactly like any manually-created incident, and
+`soc_visible_organization_ids()` keys off that column, not the
+creator.
+
+**Notification**: `notify(db, "incident.auto_created", ...)` (new
+`EVENTS` entry in `app/notifications.py`) -- same base SOC routing as
+`alert.high_severity`.
+
+**Migration** (`migrations/versions/f3a4b5c6d7e8_auto_incident_rule.py`,
+hand-written, single head after `f1a2b3c4d5e6`): adds nullable
+`organization_settings.auto_incident_threshold` (reuses the
+`event_severity` enum, `create_type=False`) and
+`auto_incident_min_confidence` (float), plus a unique index
+`uq_incident_alerts_alert_id` on `incident_alerts.alert_id`
+(tightens the pre-existing manual `/incidents/from-alerts` endpoint
+too -- see `docs/DECISIONS.md`). Downgrade drops all three.
+
+**`GET`/`PATCH /api/v1/organization/ai-settings`** (owner-only,
+unchanged gate, unchanged endpoint from S5): now also carries
+`auto_incident_threshold` (an `EventSeverity` value or `null`) and
+`auto_incident_min_confidence` (0-1 or `null`), with the same
+clear-to-`null`-via-`model_fields_set` PATCH semantics as the
+`auto_ticket_*` pair, and the same `invalid_confidence` 400 if
+`auto_incident_min_confidence` is sent outside `[0, 1]`. No new
+endpoint -- this prompt reuses the S5 owner settings surface rather
+than adding a second one. No UI is built here (comes with S5's own
+settings page).
+
+| Method & Path | Scope | Notes |
+|---|---|---|
+| `GET`/`PATCH /api/v1/organization/ai-settings` | owner-only | Now also `auto_incident_threshold`/`auto_incident_min_confidence` |

@@ -92,6 +92,7 @@ class Settings(BaseSettings):
 
 
 DEFAULT_SECRET_KEY = "sentinelx-dev-secret-change-me"
+MIN_SECRET_KEY_LENGTH = 32
 
 
 def _require_secret_key_in_non_dev(settings: "Settings") -> None:
@@ -102,16 +103,50 @@ def _require_secret_key_in_non_dev(settings: "Settings") -> None:
     token this server issues could be forged by anyone who reads this
     source file. Fails fast at import time rather than silently signing
     tokens with a public default.
+
+    S9: also refuses a custom-but-weak key (shorter than
+    MIN_SECRET_KEY_LENGTH) -- swapping the well-known default for a short
+    guessable string would otherwise satisfy the old check while still
+    being brute-forceable.
     """
     if settings.env.lower() == "dev":
         return
-    if not settings.secret_key or settings.secret_key == DEFAULT_SECRET_KEY:
+    if (
+        not settings.secret_key
+        or settings.secret_key == DEFAULT_SECRET_KEY
+        or len(settings.secret_key) < MIN_SECRET_KEY_LENGTH
+    ):
         raise RuntimeError(
-            "SECRET_KEY must be set to a real, private value when ENV is not "
-            "'dev' (current ENV=" + repr(settings.env) + "). Set SECRET_KEY "
-            "in the environment or backend/.env before starting the server."
+            "SECRET_KEY must be set to a real, private value of at least "
+            f"{MIN_SECRET_KEY_LENGTH} characters when ENV is not 'dev' "
+            "(current ENV=" + repr(settings.env) + "). Set SECRET_KEY in the "
+            "environment or backend/.env before starting the server."
+        )
+
+
+def _require_https_frontend_url_in_prod(settings: "Settings") -> None:
+    """
+    FRONTEND_URL is embedded in emailed links (invitation accept,
+    password reset) -- see app/invite_service.build_invite_link and
+    CONVENTIONS.md "Configuration and URLs". Serving those over plain
+    HTTP in a real deployment would send session-bearing tokens (an
+    invite/reset token in the query string) across the network in the
+    clear. Only checked for ENV=="prod" specifically (not every non-dev
+    value like "staging"), matching the S9 prompt's own wording -- a
+    staging environment behind a dev-only HTTP tunnel is a judgment call
+    left to whoever runs one, not something this guard should block.
+    """
+    if settings.env.lower() != "prod":
+        return
+    if settings.frontend_url.lower().startswith("http://"):
+        raise RuntimeError(
+            "FRONTEND_URL must be an https:// URL when ENV=prod (current "
+            "FRONTEND_URL=" + repr(settings.frontend_url) + "). Emailed "
+            "invite/reset links must never carry their tokens over plain "
+            "HTTP outside local development."
         )
 
 
 settings = Settings()
 _require_secret_key_in_non_dev(settings)
+_require_https_frontend_url_in_prod(settings)

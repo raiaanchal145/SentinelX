@@ -114,6 +114,38 @@ def _benign_email(i: int) -> dict:
     }
 
 
+@attack(
+    "newsletter_many_links",
+    description="Hard benign: an internal newsletter with many ordinary links to the org's own domain",
+)
+def generate_newsletter_many_links(count: int = 1) -> list[dict]:
+    recipient = f"{random_username()}@{ORG_DOMAIN}"
+    sections = ["engineering", "product", "hr", "security", "facilities", "events", "wellness", "it-helpdesk"]
+    urls = [
+        {"href": f"https://intranet.{ORG_DOMAIN}/{section}", "anchor_text": f"Read more: {section}"}
+        for section in sections
+    ]
+    raw = {
+        "sender": f"internal-communications@{ORG_DOMAIN}",
+        "recipient": recipient,
+        "subject": "SentinelX Monthly Newsletter - Many Updates Inside",
+        "body": "This month's newsletter rounds up updates across the company -- follow any of the links below for the full story.",
+        "headers": {"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+        "urls": urls,
+        "attachments": [],
+    }
+    return [
+        {
+            "timestamp": random_recent_timestamp(minutes_back=20, index=0, total=1),
+            "source_type": "custom_json",
+            "event_type": "email.received",
+            "message": f"Email received: '{raw['subject']}' from {raw['sender']} to {recipient}",
+            "user": recipient,
+            "raw": raw,
+        }
+    ]
+
+
 @attack("phishing_email", description="Realistic phishing emails (and a benign minority) through the real email analyzer")
 def generate_phishing_email(count: int = 30) -> list[dict]:
     events: list[dict] = []
