@@ -1697,3 +1697,117 @@ ambiguous and needed a documented pick.
   owner-only "Automation and AI" surface. No new UI is built here (the
   prompt says the toggle comes with S5 and explicitly says not to
   build UI in this prompt).
+
+## S9 Security hardening -- route classification + the generated matrix (STEP 1-2)
+
+- **`app/route_audit.py` is a new shared module, factored out of
+  `scripts/route_inventory.py`'s STEP-1 report.** It holds the route
+  classifier (`classify_route`, `walk_dependencies`, `closure_vars`,
+  `list_routes`) and the public allowlist (`EXPECTED_NO_SESSION_AUTH`),
+  importable from both the report script and
+  `backend/tests/test_route_matrix.py`. This matters specifically
+  because the two must never classify the same route two different
+  ways -- a shared source of truth instead of two copies that could
+  silently drift.
+- **Auth classification by dependency-tree introspection, not path
+  guessing.** `classify_route` walks `route.dependant.dependencies`
+  recursively looking for `app.scope.get_current_account` (however many
+  layers of `org_scope`/`require_module`/`require_roles`/`require_admin`/
+  `require_active_organization` wrap it) -> `"session"`; an endpoint
+  signature with a bare `authorization` parameter and no `Depends` chain
+  (the event-source/device-agent API-key paths, which authenticate by
+  hand inside the function body) -> `"manual-header"`; neither ->
+  `"none"`. `require_module(key, write=...)`'s module key and write flag
+  are recovered from that dependency's closure (`__closure__`/
+  `co_freevars` on the `_check` function `require_module` returns) since
+  FastAPI exposes no other way to get `key`/`write` back out of an
+  already-built dependency graph.
+- **STEP 1 live run found 171 routes, 2 outside the prompt's named
+  public allowlist, both confirmed legitimate**: `GET
+  /api/v1/devices/consent-categories` (static, non-sensitive reference
+  data, explicitly under a `# Public / Preview Endpoints` comment) and
+  `GET /api/v1/devices/enrollment-tokens/{token}/preview` (the device-
+  enrollment analogue of the already-public invite lookup -- a single-
+  use token in the path is the de facto authentication: 404 unknown,
+  410 revoked/expired). Both added to `EXPECTED_NO_SESSION_AUTH`. Every
+  other route matched "session" as expected -- no real gap found.
+- **STEP 2(a)/(b) are parametrized differently on purpose.** Every
+  backend test pays a full schema create/drop per test function
+  (conftest.py's `db_session` fixture, NullPool, one event loop per
+  test -- see its own docstring). (a) parametrizes one test id per
+  route (~155 of them): cheap per instance (one HTTP call, no DB
+  writes beyond the schema itself) and names the regressing route
+  directly, which matters most for a security gate. (b) would be the
+  same ~155 routes times 5 account kinds times 2 soc_modes if
+  parametrized the same way (~1500 schema create/drops) for a check
+  that's cheap to batch internally, so it instead parametrizes only by
+  (account kind, soc_mode) -- 10 instances -- and loops every module-
+  gated route inside each, collecting every mismatch into one
+  assertion. A single run still names every offending route, just
+  inside one failure message per (account, soc_mode) instead of one
+  test id per (route, account, soc_mode) triple.
+- **(b)'s oracle is `get_effective_access()` itself, not a hand-copied
+  role table.** The test computes `expected_blocked = level is None or
+  (write and level != "write")` from the SAME function
+  `require_module`'s `_check()` calls in production, then independently
+  re-derives the pass/fail expectation and compares it against the real
+  HTTP response. This is not circular: a bug in `_check()`'s own
+  comparison logic (e.g. an inverted condition) would still be caught,
+  because the test's "should this be blocked" formula is written
+  independently in the test itself, with `get_effective_access()`'s
+  *data* (not its *decision*) as the only shared input. It does mean
+  `get_effective_access()` itself is trusted as ground truth for what
+  access SHOULD be -- a bug in the role-default table or the org/user
+  override logic inside that function would not be caught by this test
+  (it would need a separate, narrower unit test against
+  `ROLE_DEFAULT_MODULES` directly, which this pass didn't add).
+  `super_admin`/`platform_soc_analyst` are excluded from the matrix
+  entirely: `require_module`'s own `_check()` returns early for them
+  (access.py's own module docstring), so there is no (role, module)
+  outcome to assert.
+- **(c)'s fixture registry covers 9 resource types across 11 GET-by-id
+  routes**: incidents, alerts, assets, devices, event-sources (both
+  `/{source_id}` and `/{source_id}/keys`), events (SecurityEvent),
+  approvals, tickets, and reports (both `/{report_id}` and
+  `/{report_id}/csv`). Incident/Alert/Asset/DeviceEnrollment/
+  EventSource/SecurityEvent/Approval are built by direct ORM
+  construction, mirroring the exact field sets already established in
+  `test_incidents.py`/`test_admin_oversight.py`/`test_events_access.py`/
+  `test_stats_overview.py`; Ticket/Report go through the real API
+  (`POST /api/v1/tickets`, `POST /api/v1/reports/generate`) since both
+  have enough creation-time business logic (ticket numbering, report
+  snapshotting) that re-deriving it via direct ORM would drift from the
+  real thing. **Deliberately excluded, not "not covered"**:
+  `admin_organizations.py`'s 5 `/{organization_id}...` routes --
+  they're platform-admin-gated (`require_platform_admin`/
+  `require_super_admin`), never reachable by an ordinary
+  `organization_admin`/user session token at all, so there is no "org
+  B's own token" shape for them; the real analogous risk
+  (`platform_soc_analyst`'s assigned-vs-unassigned organization
+  visibility) is already covered by existing tests in
+  `test_assets.py`/`test_incidents.py`. **Genuinely not covered** (time-
+  boxed out of this pass, printed by the test as "NOT COVERED" rather
+  than silently passed): the two evidence-download routes
+  (`incidents.py` and `tickets.py`'s `.../evidence/{evidence_id}/
+  download`) -- both need a second, nested evidence-record fixture this
+  pass didn't build.
+- **Needs a live pytest run to confirm** (this was all written and
+  `py_compile`-checked against the real repo via the device bridge, but
+  never executed -- no way to run the Windows venv's `pytest` from this
+  session): the FastAPI dependency-resolution-order claim behind (a)
+  and the path-substitution approach (verified by reading
+  `solve_dependencies()` in this checkout's own
+  `.venv/Lib/site-packages/fastapi/dependencies/utils.py` -- confirmed
+  that **all** of a route's own `Depends(...)` sub-dependencies resolve
+  or raise, in a loop, strictly before that route's own
+  path/query/header/body parameters are parsed at all -- so an
+  unauthenticated request 401s before a dummy UUID path param or an
+  empty JSON body could ever cause an unrelated 422), the
+  `_dummy_path`/single-param-substitution approach for (c)'s isolation
+  check (each registered path pattern has exactly one placeholder, so a
+  blanket regex substitution is safe, but this hasn't been exercised
+  against the real, running app), and whether every role in every
+  soc_mode in (b) actually logs in and reaches its target route without
+  an unrelated 500 (an account/org combination this pass didn't think
+  through, e.g. a role with zero modules enabled hitting a route this
+  pass assumed would just 403 cleanly).
