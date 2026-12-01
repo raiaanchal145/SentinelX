@@ -1392,3 +1392,90 @@ docstring), so this check runs before it. No token is `401` as usual.
 | `audit_log_scope_not_found` | 404 | `audit_logs.py`: `organization_id` not visible to the caller |
 | `audit_export_too_large` | 413 | `audit_logs.py`: filtered export would exceed 10,000 rows |
 | `invalid_cursor` | 400 | `audit_logs.py` / `notifications.py`: malformed pagination cursor |
+
+## AI settings, custom detection rules, assignment rules, SLA policies (S5/P24)
+
+**`GET`/`PATCH /api/v1/organization/ai-settings`** (owner-only, unchanged
+gate): now also carries `auto_ticket_threshold` (an `EventSeverity`
+value or `null`), `auto_ticket_min_confidence` (0-1 or `null`), and
+`low_risk_automation_enabled` (bool, default `false`, fails closed).
+Both `auto_ticket_*` columns `null` disables auto-ticketing entirely.
+An explicit `null` in the PATCH body clears a nullable field back to
+"off"/"use the platform default" (checked via `model_fields_set`, not
+`is not None` -- the cost caps' own existing doc comment already
+claimed this but the code didn't actually do it before this
+milestone). `GET` also returns `last_changed: {actor_name, changed_at}
+| null` -- the most recent `ai_settings.update` audit row for this
+organization, since the owner is always the actor here.
+
+**`POST`/`PATCH`/`DELETE /api/v1/detection/rules`{,`/{id}`}**:
+organization-owned custom rules only -- **owner (organization_admin)
+only**, a narrower gate than the existing
+`PATCH /rules/{id}/enabled` toggle (owner **or** security_manager).
+`rule_type` is `threshold` or `pattern` only (sequence rules stay
+built-in-only); `condition` is validated against
+`app/detection/definitions.py`'s matching Pydantic model. Limits: 50
+custom rules per organization, name 3-150 chars, MITRE id format
+`T####` or `T####.###`, `dedup_window_seconds` 60-86400. `rule_type`
+is not editable via `PATCH` -- delete and recreate instead. A built-in
+rule or another organization's rule 404s on `PATCH`/`DELETE` here,
+exactly like a nonexistent id. Every write is audited
+(`detection_rule.create`/`.update`/`.delete`) with before/after.
+
+REGEX SAFETY (`app/detection/definitions.py`): a `PatternCondition`
+with `op: "regex"` is capped at 200 characters and rejected if it has
+a nested quantifier (`has_nested_quantifier`, e.g. `(a+)+`, `(.*)*`).
+Independently, `condition_matches()` now caps the actual event value a
+regex ever runs against to 2000 characters, for every rule
+(built-in or custom) -- the pattern can be trusted once validated, the
+attacker-controlled event data it runs against can't be.
+
+**`GET /api/v1/detection/rules`**: each row now also carries
+`hits_7d` -- this organization's `rule_hits` count for that rule in
+the last 7 days (always 0 for a brand-new rule).
+
+**`POST /api/v1/detection/rules/test-dry-run`**: owner or
+security_manager. Body: `{rule_type, condition}` (a draft, not yet
+created). Evaluates it against the organization's last 500
+`security_events` with the existing pure `evaluate()` function and
+returns `{events_considered, match_count, matches: [{group_key,
+event_count}, ...][:20]}`. Side-effect free: never writes a `RuleHit`,
+never creates a `DetectionRule` row, never touches the real
+`detection:window:*` state in Redis.
+
+No rule cache exists to invalidate: `app/detection/engine.py`'s
+`_enabled_rules()` already queries `detection_rules` fresh on every
+batch, so a new or edited custom rule is visible on the very next
+event batch with no worker restart.
+
+**`GET /api/v1/assignment-rules/teams`**: owner or security_manager
+(same gate as the assignment rules themselves). `{teams: [{id,
+name}]}`, this organization only -- added because
+`GET /organization/teams` is owner-only and the Assignment rules
+page's team picker needs security_manager access too.
+
+**`GET /api/v1/sla-policies`**: owner or security_manager, org-scoped.
+`{sla_policies: [{id, priority, acknowledge_minutes, resolve_minutes,
+business_hours_only, created_at}], editable: false}`. READ-ONLY -- no
+write endpoint exists for `sla_policies` (see `docs/DECISIONS.md` "S5
+SLA policies scope"); `editable` is always `false` today so the
+frontend has an explicit signal rather than inferring it from the
+absence of a PATCH route.
+
+| Method & Path | Scope | Notes |
+|---|---|---|
+| `GET`/`PATCH /api/v1/organization/ai-settings` | owner-only | Now also auto-ticket gate + low-risk-automation + last_changed |
+| `POST /api/v1/detection/rules` | owner-only | Create a custom rule; 400 `custom_rule_limit_reached` past 50/org |
+| `PATCH`/`DELETE /api/v1/detection/rules/{id}` | owner-only | Custom rules only; 404 for a built-in or another org's rule |
+| `POST /api/v1/detection/rules/test-dry-run` | owner or security_manager | Side-effect free |
+| `GET /api/v1/assignment-rules/teams` | owner or security_manager | id/name only |
+| `GET /api/v1/sla-policies` | owner or security_manager | Read-only; no PATCH exists |
+
+### New error codes
+
+| Code | Status | Where |
+|---|---|---|
+| `custom_rule_write_required` | 403 | `detection.py`: non-owner attempted POST/PATCH/DELETE on `/rules` |
+| `custom_rule_limit_reached` | 400 | `detection.py`: organization already has 50 custom rules |
+| `invalid_confidence` | 400 | `organization.py`: `auto_ticket_min_confidence` outside [0, 1] |
+| `sla_policies_read_required` | 403 | `sla_policies.py`: caller is neither owner nor security_manager |

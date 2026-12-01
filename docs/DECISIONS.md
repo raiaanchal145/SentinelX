@@ -1263,3 +1263,103 @@ ambiguous and needed a documented pick.
   move `TriageRow` out of `lib/data.ts`, and re-run lint/build on a
   machine where the npm native bindings resolve correctly before
   deleting the mock store.
+
+## S5 (P24) configuration UIs plus custom-rule backend
+
+- **Custom detection rule write access is owner-only, deliberately
+  narrower than the existing enable/disable toggle.** The toggle
+  (`PATCH /rules/{id}/enabled`) already let `security_manager` flip
+  any rule -- built-in or custom -- on/off per organization; this
+  milestone's own prompt scopes *minting, editing, and deleting* a
+  custom rule to the owner alone. Two separate FastAPI dependencies
+  make this explicit rather than overloading one: `require_detection_write`
+  (unchanged, owner-or-security_manager, the toggle's gate) and the new
+  `require_custom_rule_write` (owner only). The frontend's shared
+  `DetectionRulesPage` mirrors this: both roles see the table and can
+  use the toggle, but the create/edit/delete controls only render for
+  `organization_admin`.
+
+- **Sequence rules stay built-in-only.** `ThresholdDefinition` and
+  `PatternDefinition` are the only two shapes a custom rule's
+  `condition` can validate against; `rule_type: "sequence"` is
+  rejected at the Pydantic level (`Literal["threshold", "pattern"]`).
+  Ordering logic over an arbitrary, org-supplied list of steps is a
+  meaningfully bigger attack surface than the other two rule types,
+  and the prompt's own CONTEXT scopes custom rules to threshold and
+  pattern.
+
+- **REGEX SAFETY is three independent static guards, no new
+  dependency.** Once an organization can submit its own regex (not
+  just a developer-authored built-in), a catastrophic pattern like
+  `(a+)+` or `(.*)*` becomes attacker/self-inflicted ReDoS on every
+  event batch the worker evaluates. Guard 1: a regex pattern is capped
+  at 200 characters. Guard 2: `has_nested_quantifier()` rejects the
+  textbook nested-quantifier shapes outright at validation time (a
+  heuristic regex over the pattern's own text, not exhaustive -- a
+  nested quantifier can also hide behind alternation or a
+  backreference -- but it catches every shape this engine's own tests,
+  and the two examples the prompt names, actually use). Guard 3:
+  `condition_matches()` now caps the actual event VALUE a regex ever
+  runs against to 2000 characters, for every rule including built-ins
+  -- the pattern itself can be trusted once validated, but the value
+  it runs against is always attacker-controlled event data (e.g. a
+  process command line), so the guard belongs at match time, not just
+  at creation time. No timeout-based guard was added (that would need
+  a new dependency such as the `regex` module's timeout support, which
+  this project's own conventions require asking about first); the
+  static guards are sufficient for the shapes this milestone's own
+  "prove it's rejected" requirement names.
+
+- **No rule cache exists to invalidate -- the prompt's own premise
+  didn't match the code, and the code wins.** The prompt asks to "find
+  how `app/detection/state.py` or the engine caches rules and add
+  invalidation (a version counter or a short TTL)". `state.py` turned
+  out to hold the sliding-window EVENT state (Redis sorted sets, keyed
+  per org/rule/group) -- not a rule-list cache. `engine.py`'s
+  `_enabled_rules()` already queries `detection_rules` fresh from
+  Postgres on every batch (its own docstring: evaluation runs inline
+  at the end of `process_events`, no second queue hop). So a new or
+  edited custom rule is already visible on the very next batch with no
+  caching layer to invalidate and no worker restart needed --
+  confirmed directly in
+  `test_new_custom_rule_is_immediately_visible_to_the_engine` rather
+  than adding a cache (and its invalidation path) that would be pure
+  overhead with no bug to fix.
+
+- **SLA policies: read-only, per the prompt's own DECIDE branch.**
+  `sla_policies` already exists as its own table (seeded with 4
+  default priority rows on organization creation,
+  `app/tickets.py::seed_default_sla_policies`) and is already read by
+  the ticket SLA stamping, but no endpoint exposed it at all before
+  this milestone. Per S5's own prompt: "if no [endpoint], show a
+  read-only table... do not widen scope" -- so this adds
+  `GET /api/v1/sla-policies` only, no `PATCH`. If a future milestone
+  wants editable SLA policies, that's a new, separately-scoped
+  decision, not an extension of this one.
+
+- **A new, narrow `GET /api/v1/assignment-rules/teams` instead of
+  widening the owner-only teams endpoint.** The Assignment rules page
+  (owner + security_manager, matching the rules themselves) needs a
+  team picker, but `GET /organization/teams` is owner-only
+  (`require_org_owner`) and security_manager doesn't otherwise manage
+  teams. Rather than widen that endpoint's gate -- which would hand
+  security_manager visibility into team membership/description beyond
+  what this feature needs -- the new endpoint returns id/name only,
+  under the exact same gate as the assignment rules themselves.
+
+- **Two pre-existing bugs fixed in passing, both directly adjacent to
+  code this milestone had to touch anyway:**
+  - `PATCH /organization/ai-settings`'s own doc comment already
+    claimed an explicit `null` clears a cost cap back to the platform
+    default, but the code used `is not None`, which can never tell an
+    omitted field from an explicitly-sent `null` -- so a client could
+    never actually clear a cap. Fixed using `payload.model_fields_set`
+    (the pattern already established in `assets.py`/`event_sources.py`),
+    alongside the two new nullable columns that need the same
+    clear-to-off behavior.
+  - The frontend's shared `request()` helper (`src/lib/api.ts`)
+    unconditionally called `response.json()`, which throws on a `204
+    No Content` body (e.g. the new `DELETE /detection/rules/{id}`) --
+    a successful delete would have surfaced as a false "failed" error.
+    `request()` now returns `undefined` for any `204` before trying to
+    parse a body.
