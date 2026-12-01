@@ -78,6 +78,20 @@ class RulePayload(BaseModel):
         return value
 
 
+@router.get("/teams")
+async def list_teams_for_assignment(
+    db: AsyncSession = Depends(get_db), scope: Scope = Depends(_rules_gate)
+):
+    """S5 (P24): the Assignment rules page's own team picker. Deliberately
+    narrow -- id/name only, same owner-or-security_manager gate as the
+    rules themselves -- rather than widening GET /organization/teams
+    (owner-only) to a role that doesn't otherwise manage teams."""
+    teams = (
+        await db.execute(select(Team).where(Team.organization_id == scope.organization_id).order_by(Team.name))
+    ).scalars().all()
+    return {"teams": [{"id": str(t.id), "name": t.name} for t in teams]}
+
+
 @router.get("")
 async def list_rules(
     db: AsyncSession = Depends(get_db), scope: Scope = Depends(_rules_gate)
