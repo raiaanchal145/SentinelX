@@ -762,7 +762,7 @@ is 404 `incident_not_found`.
 | Method & path | Notes |
 |---|---|
 | `GET /` | Filters: `status`, `severity`, `assignee` ("me" or an account id), `asset_id`, `time_from`/`time_to` (on `opened_at`), `organization_id` (platform roles; invisible id 404). Keyset cursor on `(opened_at DESC, id DESC)`; rows carry `alert_count` and `open_ticket` (the incident's OPEN remediation ticket as `{id, ticket_number, status, priority}`, absent when none is open; resolved/closed tickets do not count). |
-| `GET /{id}` | The incident plus `alerts`, `events`, `assets`, `duplicate_of`, the full `timeline`, and `allowed_next_states` -- the transition map's row for the incident's status, filtered to what THIS caller may do: a writer sees the full list, the security_manager sees `["ESCALATED"]` (their one write, both soc modes), and read-only callers (owner oversight, the IT developer's shared window) see `[]` so a UI can render its action buttons straight from this field. |
+| `GET /{id}` | The incident plus `alerts`, `events`, `assets`, `duplicate_of`, the full `timeline`, `allowed_next_states`, and `recommended_response` (S6: the deterministic playbook for this incident's linked alerts -- see "Remediation playbooks" below -- `[]` when nothing on it matched a covered scenario; never AI-generated, present even when the organization has AI off) -- the transition map's row for the incident's status, filtered to what THIS caller may do: a writer sees the full list, the security_manager sees `["ESCALATED"]` (their one write, both soc modes), and read-only callers (owner oversight, the IT developer's shared window) see `[]` so a UI can render its action buttons straight from this field. |
 | `PATCH /{id}` | `title`, `description`, `severity`, `assigned_account_type`+`assigned_account_id` (assignee validated by soc mode: a managed org's incidents assign to assigned platform SOC analysts, an in-house org's to its own soc_analyst users; unknown id 404 `assignee_not_found`, wrong role 422 `assignee_not_in_scope`). No-op changes write nothing. |
 | `POST /{id}/transition` | The one state-change door (table above). |
 | `POST /{id}/links` | `{action: add\|remove, alert_id | event_id | asset_id}` -- exactly one target (400 `link_target_required`); every row must belong to the incident's organization (404). Adding an asset with no primary asset set makes it primary. |
@@ -1481,3 +1481,72 @@ absence of a PATCH route.
 | `custom_rule_limit_reached` | 400 | `detection.py`: organization already has 50 custom rules |
 | `invalid_confidence` | 400 | `organization.py`: `auto_ticket_min_confidence` outside [0, 1] |
 | `sla_policies_read_required` | 403 | `sla_policies.py`: caller is neither owner nor security_manager |
+
+## Email analysis and remediation playbooks (S6)
+
+### Email ingestion -- no new event source type
+
+`EventSourceType` has no dedicated `email` value (adding one is an
+irreversible Postgres enum change, out of scope for this milestone),
+so an inbound email is ingested exactly like any other collector
+record, over `source_type: "custom_json"`, with `event_type:
+"email.received"` (added to the fixed vocabulary in
+`app/event_ingestion.py` -- a plain dict entry, not a schema change)
+and the email's own fields under `raw`:
+
+```json
+{
+  "timestamp": "...", "source_type": "custom_json", "event_type": "email.received",
+  "message": "Email received: '<subject>' from <sender> to <recipient>",
+  "raw": {
+    "sender": "\"Display Name\" <user@domain>", "reply_to": "...", "return_path": "...",
+    "recipient": "user@yourorg.com", "subject": "...", "body": "...",
+    "headers": {"spf": "pass|fail", "dkim": "pass|fail", "dmarc": "pass|fail"},
+    "urls": [{"href": "...", "anchor_text": "..."}],
+    "attachments": [{"name": "invoice.pdf.exe"}]
+  }
+}
+```
+
+`app/worker/parsers.py`'s `parse_custom_json` detects
+`event_type == "email.received"` and calls
+`app.email_analysis.analyze_email()` (score/verdict/severity/signals;
+see its own module docstring for the full signal list). The result
+sets the STORED event's severity (overriding the usual
+`severity_hint`/type-default resolution) and what reaches
+`security_events.raw_data` -- a flat, privacy-safe projection that
+never includes the email body (see `docs/DECISIONS.md` "S6 email
+analysis"). `org_domains` for the spoof/lookalike/mismatch signals is
+derived from the `recipient` address itself -- there is no
+organization-domain column.
+
+### New built-in detection rules
+
+| Rule | Severity | MITRE | Fires on |
+|---|---|---|---|
+| Phishing email detected | high | T1566 | `event_type=email.received` AND `raw.analysis_verdict=malicious` |
+| Suspicious email with risky attachment | medium | T1566.001 | `event_type=email.received` AND `raw.analysis_signals` contains `attachment_` |
+
+### Remediation playbooks (`app/playbooks.py`)
+
+A deterministic, data-driven registry -- never an AI call -- mapping a
+rule name or MITRE technique to an ordered list of response steps
+(`order`, `title`, `description`, `owner_role`, `risk`
+(`read_only`|`low`|`high`, the same three values as an approval's
+`risk_level`), `requires_approval`, `tool` (an existing
+`app.ai.tools` name, or `null` for a manual task -- never an invented
+tool)). Covers brute force/password spray (T1110), phishing (T1566),
+port scan, SQL injection/XSS, audit log cleared, new user created,
+service installed, and suspicious download.
+
+- `GET /api/v1/incidents/{id}` returns `recommended_response`: the
+  playbook resolved from the incident's linked alerts (oldest first),
+  or `[]` if none matched.
+- `POST /api/v1/tickets` with an `incident_id`: copies that incident's
+  `recommended_response` as `Task` rows on the new ticket
+  (`requires_approval` carried over), audited as
+  `ticket.tasks_from_playbook`. Standalone tickets are unaffected.
+- A high-risk step's "Request approval" goes through the EXISTING
+  `POST /api/v1/incidents/{id}/actions` flow (see "Approvals and
+  Response Actions API" above) -- there is no new execution path, and
+  nothing a playbook step names ever runs without that approval gate.
