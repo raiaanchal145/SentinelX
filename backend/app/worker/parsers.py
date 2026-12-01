@@ -34,11 +34,20 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.models import EventSeverity
+
 
 @dataclass
 class Parsed:
     """What a parser extracted. event_type None means "keep the declared
-    type"; "other" means "unmappable -- keep raw, classify as other"."""
+    type"; "other" means "unmappable -- keep raw, classify as other".
+
+    `severity` and `raw_override` (S6) are optional per-parser
+    overrides of the two things event_jobs.py otherwise computes
+    generically: severity defaulting and what gets stored in
+    security_events.raw_data. Only the email.received branch below
+    sets them -- every other parser leaves both None and event_jobs.py
+    falls back to its usual resolve_severity()/raw record behavior."""
 
     event_type: str | None = None
     host: str | None = None
@@ -46,6 +55,8 @@ class Parsed:
     ip: str | None = None
     process: str | None = None
     extracted: dict[str, Any] = field(default_factory=dict)
+    severity: "EventSeverity | None" = None
+    raw_override: dict[str, Any] | None = None
 
 
 # Syslog prefix: "Jan 12 03:14:15 web01 sshd[2201]: <message>"
@@ -344,6 +355,9 @@ def parse_windows(record: dict) -> Parsed:
 
 
 def parse_custom_json(record: dict) -> Parsed:
+    if record.get("event_type") == "email.received":
+        return _parse_email_received(record)
+
     raw = record.get("raw")
     parsed = Parsed()
     if isinstance(raw, dict):
@@ -353,6 +367,59 @@ def parse_custom_json(record: dict) -> Parsed:
                 if value and not getattr(parsed, dst):
                     setattr(parsed, dst, str(value))
         parsed.extracted = {k: raw[k] for k in raw if k not in ("raw",) and isinstance(raw[k], (str, int, float, bool))}
+    return parsed
+
+
+_EMAIL_SEVERITY_MAP = {
+    "info": EventSeverity.info,
+    "low": EventSeverity.low,
+    "medium": EventSeverity.medium,
+    "high": EventSeverity.high,
+    "critical": EventSeverity.critical,
+}
+
+
+def _parse_email_received(record: dict) -> Parsed:
+    """S6 Part A3: analyze the email and set BOTH the severity (from
+    the verdict, overriding the generic severity_hint/type-default
+    path) and a privacy-safe raw_data override (A2, docs/DECISIONS.md
+    "S6 email privacy") -- the body never reaches raw_override, only
+    this analysis's own output and a handful of safe, flat fields.
+
+    org_domains: derived from the recipient address(es) in the record
+    itself (no organization.domain column exists -- see
+    app/email_analysis.py's own docstring for why)."""
+    from app.email_analysis import analyze_email, extract_domains
+
+    raw = record.get("raw") if isinstance(record.get("raw"), dict) else {}
+    recipient = raw.get("recipient")
+    org_domains = extract_domains(recipient)
+
+    analysis = analyze_email(raw, org_domains)
+
+    parsed = Parsed(extracted={"email_verdict": analysis["verdict"], "email_score": analysis["score"]})
+    parsed.user = str(recipient).strip()[:150] if isinstance(recipient, str) and recipient.strip() else None
+    parsed.severity = _EMAIL_SEVERITY_MAP.get(analysis["severity"], EventSeverity.info)
+
+    sender_domain = analysis.get("sender_domain")
+    recipient_domains = extract_domains(recipient)
+    parsed.raw_override = {
+        "sender_domain": sender_domain,
+        "recipient_domains": ", ".join(recipient_domains) or None,
+        "subject": (str(raw.get("subject"))[:200] if isinstance(raw.get("subject"), str) else None),
+        "url_hosts": ", ".join(analysis["url_hosts"]) or None,
+        "attachment_names": ", ".join(analysis["attachment_names"]) or None,
+        "header_spf": (raw.get("headers") or {}).get("spf") if isinstance(raw.get("headers"), dict) else None,
+        "header_dkim": (raw.get("headers") or {}).get("dkim") if isinstance(raw.get("headers"), dict) else None,
+        "header_dmarc": (raw.get("headers") or {}).get("dmarc") if isinstance(raw.get("headers"), dict) else None,
+        "analysis_score": analysis["score"],
+        "analysis_verdict": analysis["verdict"],
+        "analysis_severity": analysis["severity"],
+        # Flat, comma-joined so a single-level "raw.<key>" PatternCondition
+        # (app/detection/definitions.py only resolves one level deep)
+        # can `contains` any one of them -- see builtin_rules.py.
+        "analysis_signals": ",".join(s["code"] for s in analysis["signals"]) or None,
+    }
     return parsed
 
 

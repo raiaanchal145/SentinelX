@@ -238,7 +238,12 @@ async def process_events(ctx: dict[str, Any], payload: dict) -> dict:
 
             asset = _match_asset(asset_cache, host=host, ip=ip)
 
-            severity = resolve_severity(record.get("severity_hint"), event_type)
+            # S6: a parser may resolve severity itself (email.received's
+            # analysis -- "sets severity from the verdict") instead of
+            # the generic severity_hint/type-default path.
+            severity = parsed.severity if parsed.severity is not None else resolve_severity(
+                record.get("severity_hint"), event_type
+            )
 
             dedup_hash = compute_dedup_hash_for_record(
                 organization_id=str(organization_id),
@@ -265,6 +270,16 @@ async def process_events(ctx: dict[str, Any], payload: dict) -> dict:
                 "extracted": parsed.extracted or None,
             }
 
+            # S6: a parser may override what reaches raw_data (email.received's
+            # privacy-safe projection -- the body never reaches this column;
+            # see app/worker/parsers.py's _parse_email_received and
+            # docs/DECISIONS.md "S6 email privacy"). Every other parser
+            # leaves raw_override None and this is unchanged from before.
+            raw_for_storage = (
+                parsed.raw_override if parsed.raw_override is not None
+                else (record.get("raw") if record.get("raw") is not None else record)
+            )
+
             event_id = uuid.uuid4()
             stmt = pg_insert(SecurityEvent).values(
                 id=event_id,
@@ -277,7 +292,7 @@ async def process_events(ctx: dict[str, Any], payload: dict) -> dict:
                 username=user,
                 source_ip=ip,
                 dedup_hash=dedup_hash,
-                raw_data=cap_raw_data(record.get("raw") if record.get("raw") is not None else record),
+                raw_data=cap_raw_data(raw_for_storage),
                 normalized_data=normalized,
             ).on_conflict_do_nothing(
                 index_elements=["organization_id", "dedup_hash"]
@@ -292,7 +307,7 @@ async def process_events(ctx: dict[str, Any], payload: dict) -> dict:
                         "username": user,
                         "source_ip": ip,
                         "occurred_at": occurred_at,
-                        "raw_data": cap_raw_data(record.get("raw") if record.get("raw") is not None else record),
+                        "raw_data": cap_raw_data(raw_for_storage),
                         "normalized_data": normalized,
                     }
                 )

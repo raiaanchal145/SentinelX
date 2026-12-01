@@ -1363,3 +1363,68 @@ ambiguous and needed a documented pick.
     a successful delete would have surfaced as a false "failed" error.
     `request()` now returns `undefined` for any `204` before trying to
     parse a body.
+
+## S6 (Part A) email analysis: privacy, org domains, and rule matching
+
+- **The email BODY is never stored (A2).** `app/email_analysis.py`
+  reads `body` only in memory, to check for urgency language -- it
+  never appears in the function's return value. `app/worker/parsers.py`'s
+  `_parse_email_received` builds a separate, privacy-safe
+  `raw_override` dict that becomes `security_events.raw_data` for an
+  `email.received` event: `sender_domain`, `recipient_domains`,
+  `subject` (truncated to 200 chars -- already true of every stored
+  subject regardless of verdict), `url_hosts`, `attachment_names`,
+  the three header verdicts (`header_spf`/`dkim`/`dmarc`), and the
+  analysis result itself (`analysis_score`/`verdict`/`severity`/
+  `signals` joined as `analysis_signals`). The sender/recipient/
+  subject/body/headers/urls/attachments the collector sent are never
+  passed through verbatim -- only this specific, flat projection is.
+  The `message` field (required by the ingestion schema, stored in
+  `normalized_data`, not `raw_data`) is likewise built by the
+  collector from subject/sender/recipient only, never the body.
+
+- **`org_domains` has no column to read it from, and this prompt
+  forbids a migration -- so it's derived from the recipient
+  address(es) already in the record, not stored anywhere.**
+  `Organization` has no `domain`/`domains` column. Rather than add one
+  (a migration, out of scope here), `_parse_email_received` calls
+  `email_analysis.extract_domains()` on the record's own `recipient`
+  field: every email already carries the address it was sent *to*,
+  and that address's domain(s) stand in for "the org's domain(s)" for
+  every domain-mismatch/lookalike/display-name-spoof signal. This
+  keeps `analyze_email()` itself pure (no DB) and keeps ingestion
+  free of an extra query. A future milestone that wants a real,
+  admin-curated domain list is a schema change, not this one.
+
+- **Built-in rule matching for the two new email rules uses
+  `raw.analysis_verdict`/`raw.analysis_signals`, not a numeric score
+  comparison, because `PatternCondition.op` has no `>=`.** The
+  "Phishing email detected" rule's own description says "score >= 70",
+  but `app/detection/definitions.py`'s `PatternCondition` only
+  supports `eq`/`contains`/`starts_with`/`ends_with`/`regex` against a
+  string value -- there's no numeric comparator to add without
+  touching that shared validator (used by every custom rule too, out
+  of scope for this prompt). `analyze_email()` already defines
+  `verdict == "malicious"` as exactly "score >= 70, or one
+  self-sufficient strong indicator" (a disguised executable
+  attachment, a look-alike/punycode domain, a URL userinfo trick --
+  see `_STRONG_MALICIOUS_CODES`), so matching on the verdict string is
+  equivalent to the described threshold and needs no engine change.
+  "Suspicious email with risky attachment" similarly matches
+  `raw.analysis_signals` `contains` `"attachment_"` -- every
+  attachment-related signal code shares that prefix, so one `contains`
+  condition catches any of them (executable, script/macro, double
+  extension, password-protected archive hint) regardless of the
+  overall verdict. Both fields are written one level deep under `raw.`
+  deliberately: `event_field()` only resolves `raw.<key>` as a single
+  `.get()`, not a dotted path, so a nested `raw.analysis.verdict` would
+  silently never match -- this is why `raw_override` is flat.
+
+- **Severity for an `email.received` event comes from the analysis
+  verdict, not the generic `severity_hint`/type-default path.**
+  `app/worker/parsers.py`'s `Parsed` dataclass gained two new optional
+  fields, `severity` and `raw_override`, both defaulting to `None` so
+  every other parser is unaffected. `app/worker/event_jobs.py` uses
+  `parsed.severity` when a parser sets it (only the email branch does)
+  and otherwise falls back to `resolve_severity()` exactly as before;
+  same shape for `raw_override` vs. the record's own `raw`/itself.
