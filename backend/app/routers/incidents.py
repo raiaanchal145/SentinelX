@@ -321,13 +321,28 @@ async def _append_timeline(
 
 async def _audit(
     db: AsyncSession,
-    scope: Scope,
+    scope: Scope | None,
     incident: Incident,
     *,
     action: str,
     before: dict | None = None,
     after: dict | None = None,
 ) -> None:
+    if scope is None:
+        from app.audit import write_audit_log
+
+        await write_audit_log(
+            db,
+            actor_type=ActorType.system,
+            actor_id=None,
+            action=action,
+            organization_id=incident.organization_id,
+            target_type="incident",
+            target_id=incident.id,
+            before=before,
+            after=after,
+        )
+        return
     await audit_from_scope(
         db,
         scope,
@@ -552,15 +567,23 @@ class FromAlertsPayload(BaseModel):
 
 async def _create_incident(
     db: AsyncSession,
-    scope: Scope,
+    scope: Scope | None,
     *,
     organization_id: uuid.UUID,
     payload: CreatePayload | FromAlertsPayload,
     alert_ids: list[uuid.UUID],
+    audit_action: str = "incident.create",
 ) -> Incident:
-    """Shared creation path for both endpoints: validates every linked
-    row belongs to the organization, writes the incident + links +
-    opening timeline + audit. The caller commits."""
+    """Shared creation path for both HTTP endpoints AND the S8a
+    auto-incident worker rule: validates every linked row belongs to
+    the organization, writes the incident + links + opening timeline +
+    audit. The caller commits. scope is None for the system-initiated
+    auto-incident path -- _append_timeline() already treats None as
+    "the system" (ActorType.system, actor_id=None); created_by_type/
+    created_by_id and _audit() below do the same. audit_action lets the
+    auto-incident rule record "incident.auto_create" instead of the
+    default "incident.create" -- same row shape, different audit
+    action string per S8a STEP3."""
     severity_value = (payload.severity or "medium").lower()
     try:
         from app.models import EventSeverity
@@ -620,8 +643,12 @@ async def _create_incident(
         confidence=getattr(payload, "confidence", None),
         status=IncidentStatus.new,
         primary_asset_id=primary_asset.id if primary_asset else None,
-        created_by_type=ActorType.admin if scope.account_type == "admin" else ActorType.user,
-        created_by_id=scope.user_id,
+        created_by_type=(
+            ActorType.system
+            if scope is None
+            else (ActorType.admin if scope.account_type == "admin" else ActorType.user)
+        ),
+        created_by_id=scope.user_id if scope is not None else None,
     )
     db.add(incident)
     await db.flush()
@@ -642,7 +669,7 @@ async def _create_incident(
         scope=scope,
         metadata={"alert_ids": [str(a.id) for a in linked_alerts], "event_ids": [str(e.id) for e in event_rows]},
     )
-    await _audit(db, scope, incident, action="incident.create", after={"status": "NEW", "title": incident.title})
+    await _audit(db, scope, incident, action=audit_action, after={"status": "NEW", "title": incident.title})
 
     # P13: auto-create a remediation ticket when the organization's
     # thresholds pass (severity + confidence) and no open ticket exists

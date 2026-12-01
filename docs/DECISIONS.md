@@ -1577,3 +1577,107 @@ ambiguous and needed a documented pick.
   to `redis://localhost:16379/0`** (not committed, so it doesn't update
   itself) -- `backend/.env.example`'s default was updated to match for
   anyone setting up fresh.
+
+## S8a Auto-incident rule
+
+- **The auto-incident gate genuinely treats either column being NULL
+  as "skip that half" -- deliberately diverging from the existing
+  auto-ticket gate's real behavior, not from its own docstring.** The
+  `OrganizationSettings` model comment for `auto_ticket_min_confidence`
+  and this prompt's own CONTEXT both describe the auto-ticket pair as
+  "either column NULL means half the gate is off; both NULL disables
+  the feature" -- but `app.tickets.auto_ticket_eligible()` actually
+  requires BOTH `auto_ticket_threshold` and `auto_ticket_min_confidence`
+  to be set (`if min_severity is None or min_confidence is None:
+  return False`), an all-or-nothing gate that contradicts its own
+  documentation. That drift is pre-existing and out of scope here --
+  left untouched, just flagged in the model comment next to the new
+  columns so it isn't mistaken for precedent. `app.auto_incident._gate()`
+  instead implements STEP 3's own explicit wording ("confidence >= min
+  **when set**"): `auto_incident_threshold` set with
+  `auto_incident_min_confidence` NULL skips the confidence check
+  entirely. In practice this is also the ONLY way to get useful
+  behavior today, since nothing in this codebase ever sets
+  `Alert.confidence` yet (confirmed by grep across `app/`) -- a gate
+  that required both would make the feature permanently inert.
+
+- **No `category` on the auto-created incident.** STEP 3 says "severity
+  and category from the alert", but `Incident` has no `category`
+  column (only `Ticket` does), and `_create_incident`'s own local
+  `category` variable was already dead code before this change (never
+  passed into the `Incident(...)` constructor). Rather than add a new
+  migration for a field nothing reads, the auto-incident path omits
+  category -- consistent with every other incident-creation path
+  today.
+
+- **`incident_alerts.alert_id` gets a real unique index, which also
+  tightens the pre-existing manual `/incidents/from-alerts` endpoint.**
+  The old primary key `(incident_id, alert_id)` only stopped the same
+  alert linking twice to the SAME incident, not to two different OPEN
+  incidents -- a latent gap in the existing manual flow (no test
+  exercised it; `AlertStatus.converted` only gets set once an incident
+  is RESOLVED/CLOSED, so two still-open incidents could both claim one
+  NEW/TRIAGED alert). STEP 3 asks for real idempotency on the new
+  auto-incident path, and the correct fix is the same unique index
+  either way, so it was added once at the model/migration level rather
+  than reinvented as an application-level check used only by the new
+  code path. `migrations/versions/f3a4b5c6d7e8_auto_incident_rule.py`
+  includes a dedicated test proving the migration FAILS LOUDLY (not
+  silently) if a production database already has this latent
+  duplicate-link pattern, rather than silently dropping one of the
+  links.
+
+- **Folding an alert into an existing incident reuses the `link_change`
+  timeline entry type, not a new ad-hoc string.** The manual
+  `PATCH .../link` endpoint (`incidents.py`) already writes
+  `entry_type="link_change"` for "an alert/event/asset was linked to
+  this incident", and the frontend's `timelineEntryLabel()` has no
+  matching label for it today (it has a stale `"link"` key that no
+  backend code emits -- pre-existing drift, not touched here) --  it
+  falls through to showing the raw string. Rather than add a second,
+  parallel entry_type for the same real-world event ("an alert got
+  linked"), the auto-incident rule emits the same `link_change` type
+  with `metadata.reason = "auto-incident rule"` so a future fix to the
+  frontend label map fixes both call sites at once.
+
+- **"Open" incident statuses for the 60-minute linking window:** `NEW,
+  TRIAGED, INVESTIGATING, CONTAINMENT, REMEDIATION, VERIFICATION,
+  ESCALATED, REOPENED` -- excluding the terminal states `RESOLVED,
+  CLOSED, FALSE_POSITIVE, DUPLICATE`. `ESCALATED` and `REOPENED` both
+  transition onward to an active state in the incidents router's own
+  status-transition map, so they read as "still open, not yet put
+  away" rather than terminal. A judgment call, not dictated by the
+  prompt text -- flagged here in case a future reviewer disagrees.
+
+- **Idempotency is enforced by the unique index, not by application
+  logic alone.** `maybe_auto_incident()` checks `IncidentAlert` first
+  (so the common, non-racy case never reaches the database twice), but
+  the real guarantee against two concurrent calls for the same alert
+  is the unique index on `incident_alerts.alert_id`: the write path
+  (link-into-existing or create-new) runs inside `db.begin_nested()`
+  (a SAVEPOINT), and an `IntegrityError` from the race is caught and
+  swallowed there -- the OUTER transaction (shared with the hit writes
+  per `app.alerting`'s own docstring: "a failure rolls back hits and
+  alerts together") is never touched by that rollback.
+
+- **Hooked at alert creation only, not at every fold.** STEP 3 says
+  "after an alert is created or its severity is raised" -- but nothing
+  in `app.alerting` today ever raises an existing alert's severity
+  (the fold branch in `create_alerts_for_hits` only grows
+  `event_count`/`last_seen_at`, never `severity` or `confidence`), so
+  there is currently no code path where re-evaluating a folded alert
+  would change the gate's answer. `maybe_auto_incident()` is still
+  safe to call on every fold (idempotent either way) but is NOT hooked
+  there today, to avoid a database round-trip with no possible effect;
+  if a future change ever lets severity change post-creation, hooking
+  the fold branch too is a one-line addition.
+
+- **Settings exposed via the existing S5 owner endpoint, not a new
+  one.** S5's `GET`/`PATCH /api/v1/organization/ai-settings` is already
+  merged (owner-only, validated, audited as `ai_settings.update`), so
+  `auto_incident_threshold`/`auto_incident_min_confidence` were added
+  there alongside the structurally-identical `auto_ticket_*` pair,
+  rather than introducing a second settings endpoint for the same
+  owner-only "Automation and AI" surface. No new UI is built here (the
+  prompt says the toggle comes with S5 and explicitly says not to
+  build UI in this prompt).

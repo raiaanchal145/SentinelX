@@ -107,6 +107,14 @@ EVENTS: dict[str, EventTemplate] = {
         title="{severity} alert: {alert_title}",
         body="{alert_description}",
     ),
+    # S8a: the auto-incident rule created (or folded an alert into) an
+    # incident with no human involved -- the SOC should still see it
+    # the moment it happens, same base routing as any other alert/
+    # incident event (soc_visible_organization_ids decides who).
+    "incident.auto_created": EventTemplate(
+        title="Incident auto-created: {incident_title}",
+        body="{incident_description}",
+    ),
     # P19: the low-risk user.notify tool sends an envelope about an
     # incident. audience=soc routes like alert events, audience=owner
     # rides to the owner (the template renders both shapes).
