@@ -88,8 +88,15 @@ async def test_user_override_denies_only_that_user(db_session):
     access_b = await get_effective_access(db_session, auditor_b, org)
 
     assert "reports" not in access_a["modules"]
-    assert access_a["modules"] == {"assets": ACCESS_READ, "audit_logs": ACCESS_WRITE}
-    assert access_b["modules"] == {"assets": ACCESS_READ, "reports": ACCESS_WRITE, "audit_logs": ACCESS_WRITE}
+    # S4: the auditor also has `incidents` read access (was previously
+    # absent entirely -- see docs/DECISIONS.md "S4 Overviews").
+    assert access_a["modules"] == {"assets": ACCESS_READ, "audit_logs": ACCESS_WRITE, "incidents": ACCESS_READ}
+    assert access_b["modules"] == {
+        "assets": ACCESS_READ,
+        "reports": ACCESS_WRITE,
+        "audit_logs": ACCESS_WRITE,
+        "incidents": ACCESS_READ,
+    }
 
 
 async def test_user_override_can_never_grant_beyond_role_default(db_session):

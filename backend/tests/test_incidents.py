@@ -418,7 +418,11 @@ async def test_managed_org_routing(db_session, client):
 
 async def test_in_house_org_routing(db_session, client):
     """In-house org: own soc_analyst writes; a soc_analyst of ANOTHER
-    in-house org gets 404; auditor (no incidents module) is 403."""
+    in-house org gets 404. (The auditor's incidents access -- read-only,
+    granted in S4 -- has its own dedicated coverage below in
+    test_auditor_reads_but_every_write_is_forbidden; before S4 this test
+    also asserted the auditor got 403 here, back when the role had no
+    `incidents` module access at all.)"""
     org_a = await make_organization(db_session, soc_mode=SocMode.in_house, name="A")
     org_b = await make_organization(db_session, soc_mode=SocMode.in_house, name="B")
 
@@ -432,10 +436,6 @@ async def test_in_house_org_routing(db_session, client):
         f"/api/v1/incidents/{incident['id']}/transition", json=_transition("TRIAGED"), headers=auth(token_b)
     )
     assert resp.status_code == 404
-
-    auditor_token = await _token_for(client, db_session, org=org_a, role=UserRole.auditor)
-    resp = await client.get("/api/v1/incidents", headers=auth(auditor_token))
-    assert resp.status_code == 403  # module gate: auditor has no incidents module
 
 
 # ---------------------------------------------------------------------------
@@ -947,6 +947,17 @@ async def test_auditor_reads_but_every_write_is_forbidden(db_session, client):
     )
     assert patch.status_code == 403
     assert patch.json()["detail"]["code"] == "incident_write_not_allowed"
+
+    # ESCALATED isn't a legal transition from NEW (INCIDENT_TRANSITIONS),
+    # so move the incident to TRIAGED first (as the actual writer) --
+    # otherwise the state-machine's own 409 would fire before the
+    # role/write check ever runs, proving nothing about the auditor.
+    triage = await client.post(
+        f"/api/v1/incidents/{incident['id']}/transition",
+        json=_transition("TRIAGED"),
+        headers=auth(analyst_token),
+    )
+    assert triage.status_code == 200, triage.text
 
     transition = await client.post(
         f"/api/v1/incidents/{incident['id']}/transition",
