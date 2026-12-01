@@ -83,6 +83,58 @@ async def test_explicit_null_clears_auto_ticket_threshold_back_to_off(db_session
     assert resp.json()["auto_ticket_threshold"] is None
 
 
+async def test_owner_can_set_auto_incident_gate(db_session, client):
+    """S8a: auto_incident_threshold/auto_incident_min_confidence ride
+    the same owner-only PATCH as the auto-ticket pair."""
+    org = await make_organization(db_session, name="Auto Incident Settings Org")
+    db_session.add(OrganizationSettings(organization_id=org.id))
+    await db_session.commit()
+    token = await _owner_token(client, db_session, org)
+
+    resp = await client.patch(
+        AI_SETTINGS_BASE,
+        json={"auto_incident_threshold": "high"},
+        headers=auth(token),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["auto_incident_threshold"] == "high"
+    assert body["auto_incident_min_confidence"] is None  # untouched, stays off
+
+    get_resp = await client.get(AI_SETTINGS_BASE, headers=auth(token))
+    assert get_resp.json()["auto_incident_threshold"] == "high"
+
+    audits = (
+        (await db_session.execute(select(AuditLog).where(AuditLog.action == "ai_settings.update")))
+        .scalars()
+        .all()
+    )
+    assert audits[-1].after["auto_incident_threshold"] == "high"
+    assert audits[-1].before["auto_incident_threshold"] is None
+
+
+async def test_explicit_null_clears_auto_incident_threshold_back_to_off(db_session, client):
+    org = await make_organization(db_session, name="Auto Incident Clear Org")
+    db_session.add(OrganizationSettings(organization_id=org.id, auto_incident_threshold=EventSeverity.high))
+    await db_session.commit()
+    token = await _owner_token(client, db_session, org)
+
+    resp = await client.patch(AI_SETTINGS_BASE, json={"auto_incident_threshold": None}, headers=auth(token))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["auto_incident_threshold"] is None
+
+
+async def test_rejects_auto_incident_confidence_out_of_range(db_session, client):
+    org = await make_organization(db_session, name="Auto Incident Bad Confidence Org")
+    db_session.add(OrganizationSettings(organization_id=org.id))
+    await db_session.commit()
+    token = await _owner_token(client, db_session, org)
+
+    resp = await client.patch(AI_SETTINGS_BASE, json={"auto_incident_min_confidence": -0.1}, headers=auth(token))
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["code"] == "invalid_confidence"
+
+
 async def test_rejects_confidence_out_of_range(db_session, client):
     org = await make_organization(db_session, name="AI Settings Bad Confidence Org")
     db_session.add(OrganizationSettings(organization_id=org.id))

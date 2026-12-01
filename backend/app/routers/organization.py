@@ -741,6 +741,13 @@ class AiSettingsPatchRequest(BaseModel):
     # either can be cleared back to NULL the same way as the cost caps.
     auto_ticket_threshold: EventSeverity | None = None
     auto_ticket_min_confidence: float | None = None
+    # S8a auto-incident rule: same clear-to-off semantics as the
+    # auto-ticket pair above, but -- unlike that pair -- either column
+    # being NULL genuinely disables only that half of the gate here,
+    # not the whole feature (see the OrganizationSettings model
+    # comment and docs/DECISIONS.md "S8a Auto-incident rule").
+    auto_incident_threshold: EventSeverity | None = None
+    auto_incident_min_confidence: float | None = None
     # Fails closed: False is the column default, and app/ai/policy.py's
     # low-risk path requires it True before any low-risk AI action can
     # auto-execute instead of waiting for manager approval.
@@ -836,6 +843,8 @@ async def get_ai_settings(
         # just means "off", not "use some default".
         "auto_ticket_threshold": org_settings.auto_ticket_threshold.value if org_settings and org_settings.auto_ticket_threshold else None,
         "auto_ticket_min_confidence": org_settings.auto_ticket_min_confidence if org_settings else None,
+        "auto_incident_threshold": org_settings.auto_incident_threshold.value if org_settings and org_settings.auto_incident_threshold else None,
+        "auto_incident_min_confidence": org_settings.auto_incident_min_confidence if org_settings else None,
         "low_risk_automation_enabled": bool(org_settings and org_settings.low_risk_automation_enabled),
         "last_changed": await _last_ai_settings_change(db, scope.organization_id),
     }
@@ -885,9 +894,15 @@ async def patch_ai_settings(
     if "auto_ticket_min_confidence" in provided and payload.auto_ticket_min_confidence is not None:
         if not (0.0 <= payload.auto_ticket_min_confidence <= 1.0):
             raise _err("invalid_confidence", "auto_ticket_min_confidence must be between 0 and 1.")
+    if "auto_incident_min_confidence" in provided and payload.auto_incident_min_confidence is not None:
+        if not (0.0 <= payload.auto_incident_min_confidence <= 1.0):
+            raise _err("invalid_confidence", "auto_incident_min_confidence must be between 0 and 1.")
 
     def _threshold_value(settings_row: OrganizationSettings) -> str | None:
         return settings_row.auto_ticket_threshold.value if settings_row.auto_ticket_threshold else None
+
+    def _incident_threshold_value(settings_row: OrganizationSettings) -> str | None:
+        return settings_row.auto_incident_threshold.value if settings_row.auto_incident_threshold else None
 
     before = {
         "ai_enabled": org_settings.ai_enabled,
@@ -895,6 +910,8 @@ async def patch_ai_settings(
         "ai_monthly_cost_cap_usd": org_settings.ai_monthly_cost_cap_usd,
         "auto_ticket_threshold": _threshold_value(org_settings),
         "auto_ticket_min_confidence": org_settings.auto_ticket_min_confidence,
+        "auto_incident_threshold": _incident_threshold_value(org_settings),
+        "auto_incident_min_confidence": org_settings.auto_incident_min_confidence,
         "low_risk_automation_enabled": org_settings.low_risk_automation_enabled,
     }
     if payload.ai_enabled is not None:
@@ -907,6 +924,10 @@ async def patch_ai_settings(
         org_settings.auto_ticket_threshold = payload.auto_ticket_threshold
     if "auto_ticket_min_confidence" in provided:
         org_settings.auto_ticket_min_confidence = payload.auto_ticket_min_confidence
+    if "auto_incident_threshold" in provided:
+        org_settings.auto_incident_threshold = payload.auto_incident_threshold
+    if "auto_incident_min_confidence" in provided:
+        org_settings.auto_incident_min_confidence = payload.auto_incident_min_confidence
     if payload.low_risk_automation_enabled is not None:
         org_settings.low_risk_automation_enabled = payload.low_risk_automation_enabled
     after = {
@@ -915,6 +936,8 @@ async def patch_ai_settings(
         "ai_monthly_cost_cap_usd": org_settings.ai_monthly_cost_cap_usd,
         "auto_ticket_threshold": _threshold_value(org_settings),
         "auto_ticket_min_confidence": org_settings.auto_ticket_min_confidence,
+        "auto_incident_threshold": _incident_threshold_value(org_settings),
+        "auto_incident_min_confidence": org_settings.auto_incident_min_confidence,
         "low_risk_automation_enabled": org_settings.low_risk_automation_enabled,
     }
 
