@@ -1434,9 +1434,11 @@ attacker-controlled event data it runs against can't be.
 `hits_7d` -- this organization's `rule_hits` count for that rule in
 the last 7 days (always 0 for a brand-new rule).
 
-**`POST /api/v1/detection/rules/test-dry-run`**: owner or
-security_manager. Body: `{rule_type, condition}` (a draft, not yet
-created). Evaluates it against the organization's last 500
+**`POST /api/v1/detection/rules/test-dry-run`**: owner-only (same
+`require_custom_rule_write` gate as create/edit/delete -- only the
+owner can ever reach the create/edit form this button lives in, so the
+backend gate matches). Body: `{rule_type, condition}` (a draft, not
+yet created). Evaluates it against the organization's last 500
 `security_events` with the existing pure `evaluate()` function and
 returns `{events_considered, match_count, matches: [{group_key,
 event_count}, ...][:20]}`. Side-effect free: never writes a `RuleHit`,
@@ -1467,7 +1469,7 @@ absence of a PATCH route.
 | `GET`/`PATCH /api/v1/organization/ai-settings` | owner-only | Now also auto-ticket gate + low-risk-automation + last_changed |
 | `POST /api/v1/detection/rules` | owner-only | Create a custom rule; 400 `custom_rule_limit_reached` past 50/org |
 | `PATCH`/`DELETE /api/v1/detection/rules/{id}` | owner-only | Custom rules only; 404 for a built-in or another org's rule |
-| `POST /api/v1/detection/rules/test-dry-run` | owner or security_manager | Side-effect free |
+| `POST /api/v1/detection/rules/test-dry-run` | owner-only | Side-effect free |
 | `GET /api/v1/assignment-rules/teams` | owner or security_manager | id/name only |
 | `GET /api/v1/sla-policies` | owner or security_manager | Read-only; no PATCH exists |
 
