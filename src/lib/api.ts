@@ -127,6 +127,14 @@ export async function request<T>(
     throw new ApiError(message, response.status, code)
   }
 
+  // 204 No Content never has a body -- response.json() on an empty
+  // body throws (e.g. DELETE /detection/rules/{id}), which would
+  // surface as a false "failed" error on an action that actually
+  // succeeded. Every call site that expects this uses request<void>().
+  if (response.status === 204) {
+    return undefined as T
+  }
+
   return response.json() as Promise<T>
 }
 
@@ -1957,4 +1965,152 @@ export function apiLogin2fa(temp_token: string, code: string): Promise<LoginResp
 
 export function apiSearchPalette(q: string, limit = 5): Promise<PaletteSearchResponse> {
   return request<PaletteSearchResponse>(`/palette/search?q=${encodeURIComponent(q)}&limit=${limit}`)
+}
+
+// ---------------------------------------------------------------------------
+// S5 (P24): automation/AI settings, custom detection rules, assignment
+// rules, SLA policies (read-only). All owner-area; see
+// docs/API_CONTRACT.md "AI settings" / "Detection rules" /
+// "Assignment rules" / "SLA policies".
+// ---------------------------------------------------------------------------
+
+export type AiSettings = {
+  ai_enabled: boolean
+  platform_module_enabled: boolean
+  daily_cost_cap_usd: number
+  monthly_cost_cap_usd: number
+  explicit_daily_cap_usd: number | null
+  explicit_monthly_cap_usd: number | null
+  platform_defaults: { daily_cost_cap_usd: number; monthly_cost_cap_usd: number }
+  spent_today_usd: number
+  spent_this_month_usd: number
+  auto_ticket_threshold: "critical" | "high" | "medium" | "low" | "info" | null
+  auto_ticket_min_confidence: number | null
+  low_risk_automation_enabled: boolean
+}
+
+export type AiSettingsPatch = Partial<{
+  ai_enabled: boolean
+  ai_daily_cost_cap_usd: number | null
+  ai_monthly_cost_cap_usd: number | null
+  auto_ticket_threshold: AiSettings["auto_ticket_threshold"]
+  auto_ticket_min_confidence: number | null
+  low_risk_automation_enabled: boolean
+}>
+
+export function apiGetAiSettings() {
+  return request<AiSettings>("/organization/ai-settings")
+}
+
+export function apiPatchAiSettings(payload: AiSettingsPatch) {
+  return request<AiSettings>("/organization/ai-settings", { method: "PATCH", body: JSON.stringify(payload) })
+}
+
+export type DetectionRuleRow = {
+  id: string
+  name: string
+  description: string | null
+  rule_type: "threshold" | "sequence" | "pattern"
+  condition: Record<string, unknown>
+  severity: "critical" | "high" | "medium" | "low" | "info"
+  mitre_technique: string | null
+  builtin: boolean
+  default_enabled: boolean
+  enabled: boolean
+  organization_id: string | null
+  created_at: string | null
+  hits_7d: number
+}
+
+export function apiGetDetectionRules() {
+  return request<{ rules: DetectionRuleRow[] }>("/detection/rules")
+}
+
+export function apiPatchDetectionRuleEnabled(ruleId: string, enabled: boolean) {
+  return request<{ id: string; name: string; enabled: boolean }>(`/detection/rules/${ruleId}/enabled`, {
+    method: "PATCH",
+    body: JSON.stringify({ enabled }),
+  })
+}
+
+export type CustomDetectionRulePayload = {
+  name: string
+  description?: string | null
+  rule_type: "threshold" | "pattern"
+  condition: Record<string, unknown>
+  severity?: DetectionRuleRow["severity"]
+  mitre_technique?: string | null
+  dedup_window_seconds?: number
+}
+
+export function apiCreateDetectionRule(payload: CustomDetectionRulePayload) {
+  return request<DetectionRuleRow>("/detection/rules", { method: "POST", body: JSON.stringify(payload) })
+}
+
+export function apiPatchDetectionRule(ruleId: string, payload: Partial<CustomDetectionRulePayload>) {
+  return request<DetectionRuleRow>(`/detection/rules/${ruleId}`, { method: "PATCH", body: JSON.stringify(payload) })
+}
+
+export function apiDeleteDetectionRule(ruleId: string) {
+  return request<void>(`/detection/rules/${ruleId}`, { method: "DELETE" })
+}
+
+export type DryRunResult = {
+  events_considered: number
+  match_count: number
+  matches: { group_key: string; event_count: number }[]
+}
+
+export function apiTestDetectionRuleDryRun(payload: { rule_type: "threshold" | "pattern"; condition: Record<string, unknown> }) {
+  return request<DryRunResult>("/detection/rules/test-dry-run", { method: "POST", body: JSON.stringify(payload) })
+}
+
+export type AssignmentRuleRow = {
+  id: string
+  name: string
+  match_conditions: { field: string; op: string; value: unknown }[]
+  assign_to_team_id: string | null
+  priority_order: number
+  enabled: boolean
+  created_at: string | null
+}
+
+export function apiGetAssignmentRules() {
+  return request<{ assignment_rules: AssignmentRuleRow[] }>("/assignment-rules")
+}
+
+export type AssignmentRulePayload = {
+  name: string
+  match_conditions: { field: string; op: string; value: unknown }[]
+  assign_to_team_id: string
+  priority_order?: number
+  enabled?: boolean
+}
+
+export function apiCreateAssignmentRule(payload: AssignmentRulePayload) {
+  return request<AssignmentRuleRow>("/assignment-rules", { method: "POST", body: JSON.stringify(payload) })
+}
+
+export function apiPatchAssignmentRule(
+  ruleId: string,
+  payload: Partial<Pick<AssignmentRulePayload, "name" | "assign_to_team_id" | "priority_order" | "enabled">>,
+) {
+  return request<AssignmentRuleRow>(`/assignment-rules/${ruleId}`, { method: "PATCH", body: JSON.stringify(payload) })
+}
+
+export function apiDeleteAssignmentRule(ruleId: string) {
+  return request<void>(`/assignment-rules/${ruleId}`, { method: "DELETE" })
+}
+
+export type SlaPolicyRow = {
+  id: string
+  priority: string
+  acknowledge_minutes: number
+  resolve_minutes: number
+  business_hours_only: boolean
+  created_at: string | null
+}
+
+export function apiGetSlaPolicies() {
+  return request<{ sla_policies: SlaPolicyRow[]; editable: boolean }>("/sla-policies")
 }
