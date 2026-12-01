@@ -28,6 +28,7 @@ from app.routers import (
     palette,
     profile,
     reports,
+    sla_policies,
     stats,
     tickets,
 )
@@ -110,5 +111,6 @@ app.include_router(agent.router)
 app.include_router(admin_oversight.router)
 app.include_router(profile.router)
 app.include_router(reports.router)
+app.include_router(sla_policies.router)
 app.include_router(palette.router)
 app.include_router(audit_logs.router)
