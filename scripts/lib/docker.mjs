@@ -11,7 +11,10 @@ import { LauncherError } from './first-run.mjs';
 
 const CONTAINER_NAME = 'sentinelx-postgres';
 const REDIS_CONTAINER_NAME = 'sentinelx-redis';
-const REDIS_PORT = 6379;
+// Host-side port only (see docker-compose.yml's redis service comment
+// -- 6379 sits inside a Windows Hyper-V/WSL2 port exclusion range on
+// some machines). Must match that file's host port mapping.
+const REDIS_PORT = 16379;
 
 function tcpProbe(host, port, timeoutMs = 2000) {
   return new Promise((resolve) => {

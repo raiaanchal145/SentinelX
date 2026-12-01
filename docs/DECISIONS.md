@@ -1552,3 +1552,28 @@ ambiguous and needed a documented pick.
   "Rule quality" column on the Detection rules page instead -- real
   production outcomes, one tenant at a time, deliberately a different
   number from the dashboard card's synthetic one.
+
+
+## Redis host port moved off 6379
+
+- **`docker-compose.yml`'s redis service now maps host port `16379`
+  to the container's internal `6379`, and `scripts/lib/docker.mjs`'s
+  `REDIS_PORT` constant (used only for the dev launcher's own TCP
+  health probe) was updated to match.** On at least one team member's
+  Windows machine, `netsh interface ipv4 show excludedportrange
+  protocol=tcp` showed 6379 permanently inside a Hyper-V/WSL2 dynamic
+  port exclusion range, so Docker could never bind it on the host side
+  (`listen tcp 0.0.0.0:6379: bind: ... forbidden by its access
+  permissions`) -- confirmed via `netstat -ano | findstr :6379` coming
+  back empty (nothing was actually using the port; Windows itself was
+  blocking the bind). The usual fix (`net stop winnat` / `net start
+  winnat` in an elevated shell) failed with "Access is denied" even
+  from a window opened as Administrator, so the admin-rights path
+  wasn't available on that machine. The container's own internal port
+  is unchanged -- `redis-cli` inside the container, and anything
+  reaching it by Docker service name, are unaffected; only the
+  host-side mapping moved. **Anyone pulling this needs to update their
+  own local `backend/.env`'s `REDIS_URL` from `redis://localhost:6379/0`
+  to `redis://localhost:16379/0`** (not committed, so it doesn't update
+  itself) -- `backend/.env.example`'s default was updated to match for
+  anyone setting up fresh.
