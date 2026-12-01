@@ -579,6 +579,7 @@ function App() {
         <Route path="/auditor" element={<AuditorOverview />} />
         <Route path="/auditor/audit-logs" element={<ModuleGuard module="audit_logs"><AuditorAuditLogs /></ModuleGuard>} />
         <Route path="/auditor/incidents" element={<ModuleGuard module="incidents"><AuditorIncidents /></ModuleGuard>} />
+        <Route path="/auditor/incidents/:id" element={<ModuleGuard module="incidents"><IncidentDetail /></ModuleGuard>} />
         <Route path="/auditor/assets" element={<ModuleGuard module="assets"><AuditorAssets /></ModuleGuard>} />
         <Route path="/auditor/reports" element={<ModuleGuard module="reports"><AuditorReports /></ModuleGuard>} />
       </Route>

@@ -244,7 +244,9 @@ function IncidentDetail({ platform = false }: { platform?: boolean }) {
       ? "/organization/incidents"
       : me?.role === "security_manager"
         ? "/manager/incidents"
-        : "/soc/incidents"
+        : me?.role === "auditor"
+          ? "/auditor/incidents"
+          : "/soc/incidents"
   const incident = data.incident
   const allowed = data.allowed_next_states ?? []
 
