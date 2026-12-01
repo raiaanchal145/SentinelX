@@ -1584,6 +1584,27 @@ export type AdminOverviewResponse = {
       low: number
     }
   }
+  // S7 STEP 5: last synthetic detection-quality eval run (null = never
+  // run yet on this checkout; see backend/scripts/detection_eval.py).
+  detection_quality: DetectionQualitySummary | null
+}
+
+export type DetectionQualitySummary = {
+  generated_at: string
+  git_hash: string
+  total_scenarios: number
+  confusion_matrix: { TP: number; FP: number; TN: number; FN: number }
+  metrics: {
+    accuracy: number
+    precision: number
+    recall: number
+    f1_score: number
+    false_positive_rate: number
+    threshold: number
+    threshold_met: boolean
+  }
+  known_gap_categories: string[]
+  report_path: string
 }
 
 export type SocOversightOrg = {
@@ -2041,6 +2062,27 @@ export type DetectionRuleRow = {
 
 export function apiGetDetectionRules() {
   return request<{ rules: DetectionRuleRow[] }>("/detection/rules")
+}
+
+// S7 STEP 4/5: analyst-confirmed precision per rule, from real
+// dismissed/converted outcomes (no labelled ground truth needed) --
+// powers the "Rule quality" column on the Detection rules page.
+export type DetectionRuleQualityRow = {
+  id: string
+  name: string
+  severity: DetectionRuleRow["severity"]
+  builtin: boolean
+  alerts_created: number
+  dismissed: number
+  converted: number
+  incidents_false_positive: number
+  analyst_confirmed_precision: number | null
+}
+
+export function apiGetDetectionRuleQuality(windowDays = 30) {
+  return request<{ window_days: number; window_start: string; rules: DetectionRuleQualityRow[] }>(
+    `/detection/rules/quality?window_days=${windowDays}`
+  )
 }
 
 export function apiPatchDetectionRuleEnabled(ruleId: string, enabled: boolean) {

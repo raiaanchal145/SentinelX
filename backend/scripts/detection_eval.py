@@ -5,7 +5,9 @@ detection engine -> alerting), in a test database only, and report the
 confusion matrix, derived metrics, and a per-rule/per-severity
 breakdown. Writes docs/reports/detection-quality.md and updates the
 Detection_Metrics sheet in test_cases.xlsx via the existing excel_sync
-hook (STEP 3).
+hook (STEP 3), plus a small backend/data/detection_quality_latest.json
+summary (STEP 5) that the platform admin dashboard's "Detection
+quality" card reads -- no new table, just the last run's numbers.
 
 Usage:
     python backend/scripts/detection_eval.py [--manifest PATH] [--no-excel]
@@ -53,6 +55,7 @@ from config import DATA_DIR, DETECTION_ACCURACY_THRESHOLD, TEST_DATABASE_URL  # 
 
 DEFAULT_MANIFEST = DATA_DIR / "manifest.json"
 REPORT_PATH = ROOT / "docs" / "reports" / "detection-quality.md"
+SUMMARY_JSON_PATH = ROOT / "backend" / "data" / "detection_quality_latest.json"
 
 SEVERITY_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 # excel_sync's Detection_Metrics sheet only ever tracked these four
@@ -330,6 +333,24 @@ def write_markdown_report(report: dict[str, Any]) -> None:
     REPORT_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def write_json_summary(report: dict[str, Any]) -> None:
+    """S7 STEP 5: a small machine-readable "last run" summary --
+    deliberately not the full report (misses/false_alarms can be long
+    and are already in the markdown) so the dashboard card stays a
+    cheap read. No new table: this file IS the storage."""
+    summary = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "git_hash": _git_hash(),
+        "total_scenarios": report["total_scenarios"],
+        "confusion_matrix": report["confusion_matrix"],
+        "metrics": report["metrics"],
+        "known_gap_categories": sorted(report["per_known_gap"].keys()),
+        "report_path": str(REPORT_PATH.relative_to(ROOT)),
+    }
+    SUMMARY_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SUMMARY_JSON_PATH.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+
 def update_excel(report: dict[str, Any]) -> None:
     """STEP 3: "update the Detection_Metrics sheet through the existing
     excel_sync hook" -- register_detection_metrics() is the hook
@@ -386,6 +407,9 @@ def main() -> None:
 
     write_markdown_report(report)
     print(f"Wrote {REPORT_PATH}")
+
+    write_json_summary(report)
+    print(f"Wrote {SUMMARY_JSON_PATH}")
 
     if not args.no_excel:
         try:

@@ -7,6 +7,7 @@ import {
   Laptop,
   Server,
   ShieldAlert,
+  Target,
   Users,
 } from "lucide-react"
 
@@ -49,6 +50,7 @@ function AdminDashboard() {
   const devices = overview?.devices
   const ai = overview?.ai_usage
   const orgs = overview?.organizations
+  const detectionQuality = overview?.detection_quality
 
   return (
     <div className="flex min-h-screen bg-canvas text-white">
@@ -301,6 +303,99 @@ function AdminDashboard() {
                 </p>
               </div>
             </div>
+          </section>
+
+          {/* S7 STEP 5: last detection-quality eval run (synthetic
+              TP/TN/FP/FN through the real pipeline -- see
+              backend/scripts/detection_eval.py). Not range-scoped: a
+              point-in-time run, independent of the selector above. */}
+          <section className="mt-8 rounded-2xl border border-white/10 bg-surface p-6">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="flex items-center gap-2 text-lg font-semibold">
+                  <Target size={18} className="text-brand-400" aria-hidden="true" />
+                  Detection Quality
+                </h2>
+                <p className="mt-1 text-sm text-fg-muted">
+                  Last synthetic evaluation run through the real detection pipeline.
+                </p>
+              </div>
+              {detectionQuality && (
+                <span className="text-xs text-fg-muted">
+                  {new Date(detectionQuality.generated_at).toLocaleString()} &middot; {detectionQuality.git_hash}
+                </span>
+              )}
+            </div>
+
+            {!loading && !detectionQuality ? (
+              <div className="mt-6 rounded-xl bg-surface-sunken p-5 text-sm text-fg-muted">
+                No evaluation has been run on this checkout yet. Run{" "}
+                <code className="rounded bg-black/30 px-1.5 py-0.5 text-xs">
+                  python backend/scripts/detection_eval.py
+                </code>{" "}
+                to generate one.
+              </div>
+            ) : (
+              <>
+                <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-5">
+                  <div className="rounded-xl bg-surface-sunken p-4 text-center">
+                    <span className="text-xs text-fg-muted">Scenarios</span>
+                    <p className="mt-2 text-xl font-bold text-fg-primary">
+                      {detectionQuality?.total_scenarios ?? "..."}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-surface-sunken p-4 text-center">
+                    <span className="text-xs text-fg-muted">Accuracy</span>
+                    <p className="mt-2 text-xl font-bold text-fg-primary">
+                      {detectionQuality ? `${Math.round(detectionQuality.metrics.accuracy * 100)}%` : "..."}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-surface-sunken p-4 text-center">
+                    <span className="text-xs text-fg-muted">Precision</span>
+                    <p className="mt-2 text-xl font-bold text-fg-primary">
+                      {detectionQuality ? `${Math.round(detectionQuality.metrics.precision * 100)}%` : "..."}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-surface-sunken p-4 text-center">
+                    <span className="text-xs text-fg-muted">Recall</span>
+                    <p className="mt-2 text-xl font-bold text-fg-primary">
+                      {detectionQuality ? `${Math.round(detectionQuality.metrics.recall * 100)}%` : "..."}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-surface-sunken p-4 text-center">
+                    <span className="text-xs text-fg-muted">F1 score</span>
+                    <p className="mt-2 text-xl font-bold text-fg-primary">
+                      {detectionQuality ? `${Math.round(detectionQuality.metrics.f1_score * 100)}%` : "..."}
+                    </p>
+                  </div>
+                </div>
+
+                {detectionQuality && (
+                  <div className="mt-4 flex flex-wrap items-center gap-3 text-xs text-fg-muted">
+                    <span>
+                      TP {detectionQuality.confusion_matrix.TP} &middot; FP {detectionQuality.confusion_matrix.FP}{" "}
+                      &middot; TN {detectionQuality.confusion_matrix.TN} &middot; FN{" "}
+                      {detectionQuality.confusion_matrix.FN}
+                    </span>
+                    <span
+                      className={
+                        detectionQuality.metrics.threshold_met ? "text-success-fg" : "text-amber-400"
+                      }
+                    >
+                      {detectionQuality.metrics.threshold_met
+                        ? `Meets the ${Math.round(detectionQuality.metrics.threshold * 100)}% threshold`
+                        : `Below the ${Math.round(detectionQuality.metrics.threshold * 100)}% threshold`}
+                    </span>
+                    {detectionQuality.known_gap_categories.length > 0 && (
+                      <span>
+                        Known gap, no rule yet: {detectionQuality.known_gap_categories.join(", ")}
+                      </span>
+                    )}
+                    <span className="font-mono">{detectionQuality.report_path}</span>
+                  </div>
+                )}
+              </>
+            )}
           </section>
         </div>
       </main>

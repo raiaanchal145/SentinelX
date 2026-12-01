@@ -4,8 +4,10 @@ Provides real aggregate metrics, workloads, SLAs, and reassignments
 for platform administrators (super_admin) with isolation for platform SOC analysts.
 """
 
-from datetime import datetime, timedelta, timezone
+import json
 import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -58,6 +60,28 @@ def _parse_time_range(range_str: str) -> tuple[datetime, int]:
     if range_str == "30d":
         return now - timedelta(days=30), 30 * 24
     return now - timedelta(hours=24), 24
+
+
+# S7 STEP 5: the dashboard's "Detection quality" card reads the last
+# synthetic eval run's summary straight from this file -- written by
+# backend/scripts/detection_eval.py, no new table. Platform-wide (the
+# eval runs against synthetic scenarios, not any one organization's
+# data), so it belongs on this platform-admin overview, not an
+# org-scoped endpoint.
+DETECTION_QUALITY_SUMMARY_PATH = (
+    Path(__file__).resolve().parents[3] / "backend" / "data" / "detection_quality_latest.json"
+)
+
+
+def _load_detection_quality_summary() -> dict | None:
+    """None when the eval has never been run on this checkout (a fresh
+    clone, or before backend/scripts/detection_eval.py's first run) --
+    the dashboard card shows a "not run yet" state rather than zeros,
+    which would misleadingly read as a perfect score."""
+    try:
+        return json.loads(DETECTION_QUALITY_SUMMARY_PATH.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
 
 
 class ReassignRequest(BaseModel):
@@ -236,6 +260,10 @@ async def oversight_overview(
             "security_events": total_events_in_range,
             "incidents_by_severity": incidents_by_severity,
         },
+        # S7 STEP 5: last detection-quality eval run, or None if it has
+        # never been run on this checkout -- not range-scoped (the eval
+        # is a point-in-time run, independent of the selected range).
+        "detection_quality": _load_detection_quality_summary(),
     }
 
 

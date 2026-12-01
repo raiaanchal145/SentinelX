@@ -15,12 +15,14 @@ import { useMe } from "../../lib/me"
 import {
   apiCreateDetectionRule,
   apiDeleteDetectionRule,
+  apiGetDetectionRuleQuality,
   apiGetDetectionRules,
   apiPatchDetectionRule,
   apiPatchDetectionRuleEnabled,
   apiTestDetectionRuleDryRun,
   ApiError,
   type CustomDetectionRulePayload,
+  type DetectionRuleQualityRow,
   type DetectionRuleRow,
 } from "../../lib/api"
 
@@ -410,6 +412,11 @@ function DetectionRulesPage() {
   const [formOpen, setFormOpen] = useState(false)
   const [editingRule, setEditingRule] = useState<DetectionRuleRow | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<DetectionRuleRow | null>(null)
+  // S7 STEP 5: analyst-confirmed precision per rule, keyed by rule id.
+  // Empty object (not null) when quality data hasn't loaded yet or the
+  // call failed -- the "Rule quality" column then just reads as "No
+  // data" per row instead of breaking the page.
+  const [quality, setQuality] = useState<Record<string, DetectionRuleQualityRow>>({})
 
   function load() {
     setLoading(true)
@@ -418,6 +425,10 @@ function DetectionRulesPage() {
       .then((data) => setRules(data.rules))
       .catch((err: unknown) => setLoadError(err instanceof ApiError ? err.message : "Could not load detection rules."))
       .finally(() => setLoading(false))
+
+    apiGetDetectionRuleQuality()
+      .then((data) => setQuality(Object.fromEntries(data.rules.map((r) => [r.id, r]))))
+      .catch(() => setQuality({}))
   }
 
   useEffect(load, [])
@@ -460,6 +471,26 @@ function DetectionRulesPage() {
       { key: "mitre", header: "MITRE", render: (r) => r.mitre_technique ?? "--" },
       { key: "hits", header: "Hits (7d)", render: (r) => r.hits_7d, sortValue: (r) => r.hits_7d },
       {
+        key: "rule_quality",
+        header: "Rule quality",
+        render: (r) => {
+          const q = quality[r.id]
+          if (!q || q.analyst_confirmed_precision === null) {
+            return <span className="text-xs text-fg-muted">No data yet</span>
+          }
+          const pct = Math.round(q.analyst_confirmed_precision * 100)
+          return (
+            <div className="flex flex-col gap-0.5">
+              <Badge tone={pct >= 80 ? "success" : pct >= 50 ? "brand" : "danger"}>{pct}% confirmed</Badge>
+              <span className="text-[11px] text-fg-muted">
+                {q.converted} converted / {q.dismissed} dismissed
+              </span>
+            </div>
+          )
+        },
+        sortValue: (r) => quality[r.id]?.analyst_confirmed_precision ?? -1,
+      },
+      {
         key: "enabled",
         header: "Enabled for this org",
         render: (r) => (
@@ -497,7 +528,7 @@ function DetectionRulesPage() {
       })
     }
     return base
-  }, [isOwner])
+  }, [isOwner, quality])
 
   return (
     <div className="space-y-6 p-6 lg:p-8">
