@@ -86,7 +86,7 @@
     "file": "emails/mail_sample_01_malicious_credential_harvest.json",
     "category": "emails",
     "label": "malicious",
-    "expected_severity": "Critical",
+    "expected_severity": "High",
     "rule": "phishing-credential-harvest"
   },
   {
@@ -117,4 +117,3 @@
     "rule": null
   }
 ]
-

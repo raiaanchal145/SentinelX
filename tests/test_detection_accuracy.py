@@ -20,7 +20,7 @@ from app.detection.definitions import PatternDefinition, SequenceDefinition, Thr
 from app.detection.evaluators import evaluate_pattern, evaluate_sequence, evaluate_threshold
 from config import DATA_DIR, DETECTION_ACCURACY_THRESHOLD
 from tc import tc
-from tests.test_mail import analyze_email_payload
+from app.email_analysis import analyze_email
 
 # Global store for latest evaluated metrics so excel_sync can persist to Detection_Metrics sheet
 LATEST_DETECTION_METRICS: dict[str, Any] = {}
@@ -38,8 +38,23 @@ def evaluate_sample(sample: dict[str, Any]) -> tuple[bool, str | None, str | Non
         payload = json.load(f)
 
     if category == "emails":
-        res = analyze_email_payload(payload)
-        return res["is_phishing"], res["severity"].capitalize() if res["severity"] else None, "email_phishing_heuristic"
+        # S7 fix: this used to call a helper defined inside test_mail.py
+        # (pre-S6). S6 replaced that helper with the real
+        # app.email_analysis.analyze_email and removed the old name,
+        # which silently broke this import -- never caught because the
+        # root QA suite was not re-run after S6 landed. Mirrors the two
+        # real built-in rules exactly (app/detection/builtin_rules.py
+        # "phishing-email-detected" / "suspicious-email-risky-attachment")
+        # rather than reinventing the match logic here.
+        recipient = str(payload.get("recipient") or "")
+        org_domains = [recipient.rsplit("@", 1)[-1]] if "@" in recipient else []
+        res = analyze_email(payload, org_domains)
+        if res["verdict"] == "malicious":
+            return True, "High", "phishing-email-detected"
+        signal_codes = {s["code"] for s in res.get("signals", [])}
+        if any(code.startswith("attachment_") for code in signal_codes):
+            return True, "Medium", "suspicious-email-risky-attachment"
+        return False, None, None
 
     # For logs and network events:
     events = payload if isinstance(payload, list) else [payload]
@@ -89,7 +104,7 @@ def evaluate_sample(sample: dict[str, Any]) -> tuple[bool, str | None, str | Non
 
 def compute_dataset_metrics() -> dict[str, Any]:
     """Runs all dataset samples and computes confusion matrix and performance metrics."""
-    manifest_path = DATA_DIR / "manifest.json"
+    manifest_path = DATA_DIR / "legacy_manifest.json"
     with open(manifest_path, "r", encoding="utf-8") as f:
         samples = json.load(f)
 
