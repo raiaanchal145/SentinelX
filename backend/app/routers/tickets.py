@@ -462,6 +462,25 @@ async def create_ticket(
 
     await stamp_sla_deadlines(db, ticket)
 
+    # S6 Part B2: a ticket created FROM an incident copies that
+    # incident's recommended response (app/playbooks.py) as Task rows
+    # -- deterministic, same whether or not AI is on for this org.
+    # Standalone tickets (no incident) get no tasks here.
+    tasks_created = 0
+    if incident is not None:
+        from app.playbooks import get_recommended_response_for_incident
+
+        for step in await get_recommended_response_for_incident(db, incident):
+            db.add(
+                Task(
+                    ticket_id=ticket.id,
+                    title=step["title"],
+                    description=step["description"],
+                    requires_approval=step["requires_approval"],
+                )
+            )
+            tasks_created += 1
+
     await _append_status_history(
         db, ticket, from_status=None, to_status=TicketStatus.open, scope=scope
     )
@@ -474,6 +493,14 @@ async def create_ticket(
         metadata={"ticket_id": str(ticket.id), "ticket_number": ticket.ticket_number},
     )
     await _audit(db, scope, ticket, action="ticket.create", after={"status": "OPEN", "priority": priority})
+    if tasks_created:
+        await _audit(
+            db,
+            scope,
+            ticket,
+            action="ticket.tasks_from_playbook",
+            after={"count": tasks_created},
+        )
     await db.commit()
     await db.refresh(ticket)
     return _row(ticket)

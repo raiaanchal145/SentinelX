@@ -1105,6 +1105,12 @@ async def get_incident(
         if parent_row is not None:
             parent = {"id": str(parent_row.id), "title": parent_row.title, "status": parent_row.status.value}
 
+    # S6 Part B2: deterministic, never calls AI -- available even when
+    # the organization has AI off/disabled entirely (app/playbooks.py).
+    from app.playbooks import get_recommended_response_for_incident
+
+    recommended_response = await get_recommended_response_for_incident(db, incident)
+
     return {
         "incident": _row(incident),
         "allowed_next_states": allowed_next,
@@ -1139,6 +1145,7 @@ async def get_incident(
             for a in linked_assets
         ],
         "duplicate_of": parent,
+        "recommended_response": recommended_response,
         "pending_approvals": [
             {
                 "id": str(pa.id),
